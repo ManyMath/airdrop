@@ -1,0 +1,10 @@
+# cargokit configuration for the airdrop_cli crate.
+#
+# Precompiled binaries let consumers build airdrop_flutter without Rust:
+# cargokit downloads a signed prebuilt library matching the crate hash instead
+# of running cargo. The public key below verifies those downloads; the matching
+# private key signs them in CI (stored as the CARGOKIT_PRIVATE_KEY secret).
+# Generated with `build_tool gen-key`.
+precompiled_binaries:
+  url_prefix: https://github.com/ManyMath/airdrop/releases/download/precompiled_
+  public_key: 0000000000000000000000000000000000000000000000000000000000000000
