@@ -1,0 +1,24 @@
+name: airdrop_dart
+description: >-
+  Cross-platform BLE scanning and AirDrop discovery for Dart and Flutter.
+  Pure Dart (no Flutter dependency) with native BLE from Rust via FFI.
+version: 0.0.1
+repository: https://github.com/ManyMath/airdrop
+issue_tracker: https://github.com/ManyMath/airdrop/issues
+topics:
+  - bluetooth
+  - ble
+  - airdrop
+  - ffi
+
+environment:
+  sdk: ^3.10.0
+
+resolution: workspace
+
+dependencies:
+  ffi: ^2.1.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
