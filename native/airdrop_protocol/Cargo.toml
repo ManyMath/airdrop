@@ -1,0 +1,14 @@
+[package]
+name = "airdrop_protocol"
+version = "0.0.1"
+edition = "2021"
+description = "AirDrop application-layer protocol: plist models, CPIO archives, contact hashing, BLE payloads."
+license = "MIT"
+repository = "https://github.com/ManyMath/airdrop"
+
+[dependencies]
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+cpio = "0.4"
+hex = "0.4"
