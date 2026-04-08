@@ -10,4 +10,5 @@ export 'src/airdrop.dart';
 export 'src/airdrop_backend.dart';
 export 'src/backends/silent_backend.dart';
 export 'src/ble_device.dart';
+export 'src/continuity.dart';
 export 'src/exceptions.dart';
