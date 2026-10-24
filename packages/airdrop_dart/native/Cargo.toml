@@ -1,0 +1,28 @@
+[package]
+name = "airdrop_cli"
+version = "0.0.1"
+edition = "2021"
+description = "Native BLE scanning and AirDrop discovery for CLI tools."
+license = "MIT"
+repository = "https://github.com/ManyMath/airdrop"
+
+[lib]
+# cdylib and staticlib are what the package's build hook (hook/build.dart) can
+# bundle, depending on the link mode the app asks for; native_toolchain_rust
+# requires both. rlib so in-repo tests can call the API directly.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+btleplug = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uuid = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+# Keep rustc from stripping after linking: on macOS the post-link llvm-objcopy
+# strip in rustc <= 1.99.0 leaves LC_SYMTAB.stroff misaligned and dyld refuses
+# the dylib ("mis-aligned LINKEDIT string pool", rust-lang/rust#157750).
+# build.rs asks the linker to drop what strip would have dropped instead.
+strip = "none"
