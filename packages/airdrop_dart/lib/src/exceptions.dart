@@ -11,7 +11,7 @@ class NoBackendAvailableException extends AirdropException {
   const NoBackendAvailableException([
     super.message =
         'No airdrop backend is available in this environment. '
-        'Register one with Airdrop.registerBackend, or use airdrop_flutter.',
+        'Register one with Airdrop.registerBackend.',
   ]);
 }
 
