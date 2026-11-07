@@ -8,36 +8,31 @@ environment:
 
 workspace:
   - packages/airdrop_dart
-  - packages/airdrop_flutter
-  - packages/airdrop_flutter/example
 
 dev_dependencies:
   melos: ^7.0.0
 
 # Melos 7 reads its configuration from here (the pub-workspace root). Scripts
-# mirror CI and use the right tool per package (dart vs flutter).
+# mirror CI. Run them from the package directory where it matters: the build
+# hook only runs for the package being tested, so `test` changes into it.
 melos:
   name: airdrop
   scripts:
     analyze:
-      description: Analyze all packages.
-      run: dart analyze packages/airdrop_dart && flutter analyze packages/airdrop_flutter
+      description: Analyze the package.
+      run: dart analyze packages/airdrop_dart
     format:
       description: Check Dart formatting.
-      run: >-
-        dart format --output none --set-exit-if-changed
-        packages/airdrop_dart packages/airdrop_flutter/lib packages/airdrop_flutter/example/lib
+      run: dart format --output none --set-exit-if-changed packages/airdrop_dart
     format:fix:
       description: Apply Dart formatting.
-      run: >-
-        dart format
-        packages/airdrop_dart packages/airdrop_flutter/lib packages/airdrop_flutter/example/lib
+      run: dart format packages/airdrop_dart
     test:
-      description: Run Dart and Flutter tests.
-      run: dart test packages/airdrop_dart && flutter test packages/airdrop_flutter/test
+      description: Run the Dart tests (the build hook builds the crate first).
+      run: cd packages/airdrop_dart && dart test
     native:build:
-      description: Build the airdrop_cli shared library (for CLI/dev use).
-      run: cargo build --manifest-path native/airdrop_cli/Cargo.toml
+      description: Build the airdrop_cli shared library outside the hook (for CLI/dev use).
+      run: cargo build --manifest-path packages/airdrop_dart/native/Cargo.toml
     native:test:
       description: Run the Rust crate tests.
-      run: cargo test --manifest-path native/airdrop_cli/Cargo.toml
+      run: cargo test --manifest-path packages/airdrop_dart/native/Cargo.toml
