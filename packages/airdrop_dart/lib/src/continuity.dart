@@ -69,10 +69,12 @@ List<ContinuityMessage> parseTlv(Uint8List data) {
       // Truncated record -- stop parsing.
       break;
     }
-    messages.add(ContinuityMessage(
-      msgType: msgType,
-      payload: Uint8List.sublistView(data, i, i + length),
-    ));
+    messages.add(
+      ContinuityMessage(
+        msgType: msgType,
+        payload: Uint8List.sublistView(data, i, i + length),
+      ),
+    );
     i += length;
   }
   return messages;

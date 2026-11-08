@@ -55,9 +55,8 @@ class Airdrop {
   }
 
   static AirdropBackend _select() {
-    final available =
-        _backends.where((b) => b.isAvailable).toList()
-          ..sort((a, b) => b.priority.compareTo(a.priority));
+    final available = _backends.where((b) => b.isAvailable).toList()
+      ..sort((a, b) => b.priority.compareTo(a.priority));
     if (available.isEmpty) throw const NoBackendAvailableException();
     return available.first;
   }
