@@ -1,9 +1,9 @@
-/// Cross-platform BLE scanning and AirDrop discovery for Dart and Flutter.
+/// Cross-platform BLE scanning, Apple Continuity parsing, and AirDrop transfer
+/// for Dart and Flutter (rebased onto MIT `owly-airdrop` + `btleplug`).
 ///
 /// `airdrop_dart` is pure Dart with no Flutter dependency, so it works in CLI
-/// tools as well as Flutter apps. Native BLE scanning is reached over FFI;
-/// see [AirdropBackend] for the pluggable backend contract and [Airdrop] for
-/// the entry point.
+/// tools as well as Flutter apps. Native BLE scanning and `owly-airdrop`
+/// mDNS/TLS/HTTP transfers are reached over FFI via Dart build hooks.
 library;
 
 export 'src/airdrop.dart';
@@ -12,3 +12,4 @@ export 'src/backends/silent_backend.dart';
 export 'src/ble_device.dart';
 export 'src/continuity.dart';
 export 'src/exceptions.dart';
+export 'src/transfer.dart';

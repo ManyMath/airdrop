@@ -1,7 +1,7 @@
-/// Apple Continuity protocol TLV parser.
-///
-/// Apple BLE advertisements use manufacturer-specific data (company ID 0x004C)
-/// encoded as a sequence of Type-Length-Value records. AirDrop uses type 0x05.
+//! Apple Continuity protocol TLV parser.
+//!
+//! Apple BLE advertisements use manufacturer-specific data (company ID 0x004C)
+//! encoded as a sequence of Type-Length-Value records. AirDrop uses type 0x05.
 
 const AIRDROP_TYPE: u8 = 0x05;
 

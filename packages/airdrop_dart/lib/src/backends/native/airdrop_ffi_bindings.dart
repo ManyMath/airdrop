@@ -1,8 +1,8 @@
-// Bindings to the airdrop_cli C ABI in native/src/lib.rs.
+// Bindings to the airdrop_cli C ABI in native/src/{lib.rs,transfer.rs}.
 //
 // The build hook (hook/build.dart) compiles the crate and bundles it as a code
 // asset whose ID is this library's URI, which is where @Native looks symbols
-// up by default. The scanner handle is opaque and owned by the native side.
+// up by default.
 
 import 'dart:ffi';
 
@@ -62,9 +62,97 @@ external void airdropDeviceListFree(AirdropDeviceListFfi list);
 // --- continuity --------------------------------------------------------------
 
 /// 1 if the Apple manufacturer data holds an AirDrop TLV (type 0x05), 0 if
-/// not, -1 on a null pointer. Needs no adapter, so it doubles as the
-/// "did the hook build and bundle the library" check in the tests.
+/// not, -1 on a null pointer.
 @Native<Int32 Function(Pointer<Uint8>, Uint32)>(
   symbol: 'airdrop_parse_continuity',
 )
 external int airdropParseContinuity(Pointer<Uint8> data, int len);
+
+// --- AirDrop transfer & mDNS (owly-airdrop) ---------------------------------
+
+@Native<Uint32 Function(Pointer<Utf8>)>(symbol: 'airdrop_interface_scope_id')
+external int airdropInterfaceScopeId(Pointer<Utf8> ifname);
+
+@Native<Pointer<Utf8> Function(Uint32, Uint32)>(symbol: 'airdrop_browse_mdns')
+external Pointer<Utf8> airdropBrowseMdns(int scopeId, int timeoutMs);
+
+@Native<Pointer<Utf8> Function(Pointer<Utf8>, Uint32, Uint16)>(
+  symbol: 'airdrop_discover_peer',
+)
+external Pointer<Utf8> airdropDiscoverPeer(
+  Pointer<Utf8> addrV6,
+  int scopeId,
+  int port,
+);
+
+@Native<
+  Pointer<Utf8> Function(
+    Pointer<Utf8>,
+    Uint32,
+    Uint16,
+    Uint32,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+  )
+>(symbol: 'airdrop_send_files')
+external Pointer<Utf8> airdropSendFiles(
+  Pointer<Utf8> addrV6,
+  int scopeId,
+  int port,
+  int receiverFlags,
+  Pointer<Utf8> senderName,
+  Pointer<Utf8> pathsJson,
+);
+
+@Native<
+  Pointer<Void> Function(
+    Pointer<Utf8>,
+    Uint32,
+    Uint16,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Int32,
+  )
+>(symbol: 'airdrop_receiver_start')
+external Pointer<Void> airdropReceiverStart(
+  Pointer<Utf8> bindV6,
+  int scopeId,
+  int port,
+  Pointer<Utf8> computerName,
+  Pointer<Utf8> modelName,
+  Pointer<Utf8> saveDir,
+  int registerMdns,
+);
+
+@Native<Uint16 Function(Pointer<Void>)>(symbol: 'airdrop_receiver_port')
+external int airdropReceiverPort(Pointer<Void> handle);
+
+@Native<Pointer<Utf8> Function(Pointer<Void>)>(
+  symbol: 'airdrop_receiver_poll_events',
+)
+external Pointer<Utf8> airdropReceiverPollEvents(Pointer<Void> handle);
+
+@Native<Void Function(Pointer<Void>)>(symbol: 'airdrop_receiver_stop')
+external void airdropReceiverStop(Pointer<Void> handle);
+
+@Native<
+  Pointer<Uint8> Function(
+    Pointer<Uint8>,
+    Pointer<Uint8>,
+    Uint32,
+    Pointer<Uint32>,
+  )
+>(symbol: 'airdrop_build_ble_advert_v3')
+external Pointer<Uint8> airdropBuildBleAdvertV3(
+  Pointer<Uint8> tagPtr,
+  Pointer<Uint8> hashesPtr,
+  int hashCount,
+  Pointer<Uint32> outLen,
+);
+
+@Native<Void Function(Pointer<Utf8>)>(symbol: 'airdrop_string_free')
+external void airdropStringFree(Pointer<Utf8> ptr);
+
+@Native<Void Function(Pointer<Uint8>, Uint32)>(symbol: 'airdrop_bytes_free')
+external void airdropBytesFree(Pointer<Uint8> ptr, int len);

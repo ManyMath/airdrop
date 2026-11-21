@@ -1,29 +1,29 @@
 # airdrop
 
-BLE scanning and AirDrop discovery for Dart and Flutter, with the research
-behind a fuller AirDrop implementation alongside it.
+Cross-platform Dart/Flutter AirDrop & BLE Continuity SDK (`packages/airdrop_dart`), rebased onto MIT [`owly-airdrop`](https://crates.io/crates/owly-airdrop) (`t4t5/owly`) + `btleplug` via Dart build hooks.
 
-| path | what it is |
+| Path | What it is |
 |---|---|
-| `packages/airdrop_dart` | The Dart package. Pure Dart API, `SilentBackend` fallback, and the `airdrop_cli` Rust crate under `native/`, built by a Dart build hook on `dart run`, `dart test`, `dart build` and Flutter builds. Flutter apps depend on it directly; there is no plugin package. |
-| `native/airdrop_protocol` | AirDrop application-layer protocol in Rust (plist models, CPIO, contact hashing, BLE payloads). No FFI, not built by the hook. |
-| `spikes/` | Feasibility spikes (protocol, receive path, Linux AWDL, macOS BLE peripheral, Web Bluetooth). Not built by anything. |
-| `HURDLES.md` | What full AirDrop compatibility would take on each platform and why. |
+| [`packages/airdrop_dart`](packages/airdrop_dart) | Pure Dart + Flutter SDK (`pub.dev` target `airdrop_dart`): BLE Continuity v1+v3 scanning & parsing, plus `owly-airdrop` mDNS browse, `/Discover`, `/Ask`, `/Upload`, and TLS receiver over FFI (`hook/build.dart`). |
+| [`HURDLES.md`](HURDLES.md) | Technical hurdles for full AirDrop compatibility across platforms. |
+| [`spikes/`](spikes) | Historical feasibility spikes (kept for reference, not built). |
 
-## Building
+## Building & Testing
 
-Install rustup; the hook installs the pinned toolchain (Rust 1.94.1) and the
-target it needs on first use. Linux also needs `libdbus-1-dev` for btleplug's
-BlueZ backend. Then, from `packages/airdrop_dart`:
+Install [rustup](https://rustup.rs); the build hook installs Rust `1.94.1` and target toolchains automatically. On Linux, `libdbus-1-dev` is required for BlueZ.
 
-```
+```bash
+cd packages/airdrop_dart
 dart test
 dart run example/airdrop_example.dart
 ```
 
-Details, prerequisites per platform and what the crate can and cannot do are
-in `packages/airdrop_dart/README.md`.
+Rust crate tests directly:
+
+```bash
+cargo test --manifest-path packages/airdrop_dart/native/Cargo.toml
+```
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. See [`LICENSE`](LICENSE).

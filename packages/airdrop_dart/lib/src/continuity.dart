@@ -6,6 +6,9 @@ const int appleCompanyId = 0x004C;
 /// Continuity TLV type for AirDrop.
 const int airdropType = 0x05;
 
+/// Expected minimum length of an AirDrop Continuity TLV payload.
+const int airdropPayloadLength = 18;
+
 /// Known Continuity TLV types for reference.
 enum ContinuityType {
   airdrop(0x05),
@@ -85,52 +88,117 @@ bool containsAirdrop(Uint8List data) {
   return parseTlv(data).any((m) => m.isAirdrop);
 }
 
-/// Extracts AirDrop-specific fields from an AirDrop TLV payload.
+/// Normalizes an email address before computing its AirDrop contact hash
+/// (trimmed and ASCII-lowercased).
+String normalizeEmail(String email) => email.trim().toLowerCase();
+
+/// Normalizes an E.164 phone number before computing its AirDrop contact hash
+/// (strips `+`, spaces, punctuation, leaving ASCII digits only).
+String normalizePhone(String phone) => phone.replaceAll(RegExp(r'[^0-9]'), '');
+
+/// Extracts AirDrop-specific fields from an AirDrop Continuity TLV payload.
 ///
-/// AirDrop payloads are 18 bytes and contain:
-///   - bytes 0-1:  zeros / version
-///   - bytes 2-9:  truncated SHA-256 hash of sender's Apple ID (first 8 bytes)
-///   - bytes 10-17: truncated SHA-256 hash of sender's phone number
-///
-/// These are hashed and truncated so they cannot be reversed, but they can be
-/// correlated across sightings of the same device.
+/// Supports both Apple Continuity v1 (`0x01`) and modern v3 (`0x03`):
+/// - v1: bytes `0..8` are zero, byte `8` is `0x01`.
+/// - v3: byte `0` is `0x40`, bytes `1..4` are the 3-byte rotating [tag], bytes
+///   `4..8` are zero, byte `8` is `0x03`.
+/// - Both carry four 2-byte truncated SHA-256 contact hashes at bytes `9..17`
+///   and a trailing zero at byte `17`. In v3, Apple rotates the 4 hash slots
+///   between adverts, so [contactHashes] exposes all four slots directly.
 class AirdropPayload {
   const AirdropPayload({
     required this.raw,
+    required this.version,
+    this.tag,
     required this.appleIdHash,
     required this.phoneHash,
+    required this.emailHash,
+    required this.email2Hash,
   });
 
-  /// Parse from a ContinuityMessage whose type is 0x05.
+  /// Parse from a [ContinuityMessage] whose type is `0x05`.
   ///
-  /// Returns null if the payload is too short.
+  /// Returns `null` if the message is not AirDrop or the payload is shorter
+  /// than 18 bytes.
   static AirdropPayload? fromMessage(ContinuityMessage msg) {
     if (msg.msgType != airdropType) return null;
-    if (msg.payload.length < 18) return null;
+    if (msg.payload.length < airdropPayloadLength) return null;
+    final version = msg.payload[8];
+    final tag = version >= 3 && msg.payload[0] == 0x40
+        ? Uint8List.sublistView(msg.payload, 1, 4)
+        : null;
     return AirdropPayload(
       raw: msg.payload,
-      appleIdHash: Uint8List.sublistView(msg.payload, 2, 10),
-      phoneHash: Uint8List.sublistView(msg.payload, 10, 18),
+      version: version,
+      tag: tag,
+      appleIdHash: Uint8List.sublistView(msg.payload, 9, 11),
+      phoneHash: Uint8List.sublistView(msg.payload, 11, 13),
+      emailHash: Uint8List.sublistView(msg.payload, 13, 15),
+      email2Hash: Uint8List.sublistView(msg.payload, 15, 17),
     );
+  }
+
+  /// Parse the first AirDrop TLV record (`0x05`) directly from Apple
+  /// manufacturer data (post-company-ID bytes).
+  static AirdropPayload? fromManufacturerData(Uint8List data) {
+    for (final msg in parseTlv(data)) {
+      if (msg.isAirdrop) {
+        return fromMessage(msg);
+      }
+    }
+    return null;
   }
 
   final Uint8List raw;
 
-  /// First 8 bytes of the truncated SHA-256 of the sender's Apple ID.
+  /// Protocol version byte at offset 8 (`0x01` or `0x03`).
+  final int version;
+
+  /// Three-byte rotating tag present in v3 (`0x03`) adverts, or `null` for v1.
+  final Uint8List? tag;
+
+  /// Hash slot 0 (bytes `9..11`; Apple ID hash in v1).
   final Uint8List appleIdHash;
 
-  /// First 8 bytes of the truncated SHA-256 of the sender's phone number.
+  /// Hash slot 1 (bytes `11..13`; phone hash in v1).
   final Uint8List phoneHash;
 
-  /// Hex representation of the Apple ID hash for display/correlation.
-  String get appleIdHashHex =>
-      appleIdHash.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  /// Hash slot 2 (bytes `13..15`; email hash in v1).
+  final Uint8List emailHash;
 
-  /// Hex representation of the phone hash for display/correlation.
-  String get phoneHashHex =>
-      phoneHash.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  /// Hash slot 3 (bytes `15..17`; secondary email hash in v1).
+  final Uint8List email2Hash;
+
+  /// All four 2-byte truncated SHA-256 contact hash slots in advert order.
+  List<Uint8List> get contactHashes => [
+    appleIdHash,
+    phoneHash,
+    emailHash,
+    email2Hash,
+  ];
+
+  static String _hex(Uint8List bytes) =>
+      bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
+  /// Hex representation of the v3 rotating [tag], or `null` when absent.
+  String? get tagHex => tag == null ? null : _hex(tag!);
+
+  /// Hex representation of hash slot 0.
+  String get appleIdHashHex => _hex(appleIdHash);
+
+  /// Hex representation of hash slot 1.
+  String get phoneHashHex => _hex(phoneHash);
+
+  /// Hex representation of hash slot 2.
+  String get emailHashHex => _hex(emailHash);
+
+  /// Hex representation of hash slot 3.
+  String get email2HashHex => _hex(email2Hash);
 
   @override
-  String toString() =>
-      'AirdropPayload(appleId: $appleIdHashHex, phone: $phoneHashHex)';
+  String toString() {
+    final tagInfo = tagHex == null ? '' : 'tag: $tagHex, ';
+    return 'AirdropPayload(v$version, ${tagInfo}hashes: '
+        '[$appleIdHashHex, $phoneHashHex, $emailHashHex, $email2HashHex])';
+  }
 }

@@ -2,18 +2,11 @@
 
 ## 0.1.0
 
-- The `airdrop_cli` Rust crate now lives in this package under `native/` and
-  is built by a Dart build hook (`hook/build.dart`) on `dart run`, `dart test`,
-  `dart build` and in Flutter apps. The `airdrop_flutter` plugin package is
-  gone; Flutter apps depend on `airdrop_dart` directly.
-- Building needs rustup on the developer machine; the hook installs the
-  toolchain and targets pinned in `native/rust-toolchain.toml` on first use.
-- The `AIRDROP_CLI_LIB` environment variable, the `NativeLibrary.overridePath`
-  hook and the in-repo `target/` search are gone. The library is found through
-  the bundled code asset.
-- Flutter apps need Flutter 3.38 or newer.
-- `airdrop_parse_continuity` is bound, so the tests can reach the library on a
-  host without a Bluetooth adapter.
+- Rebased the native crate (`native/`) onto MIT [`owly-airdrop`](https://crates.io/crates/owly-airdrop) + `btleplug`:
+  - Added `AirdropTransfer` (`interfaceScopeId`, `browseMdns`, `discoverPeer`, `sendFiles`, `buildBleAdvertV3`) and `AirdropReceiver` (`start`, `pollEvents`, `stop`) backed by `owly-airdrop`'s `tokio` + `rustls` + `mdns` driver.
+  - Updated `AirdropPayload` to parse both legacy v1 (`0x01`) and modern Apple v3 (`0x03`, `0x40` + 3-byte rotating tag) Continuity `0x05` records, plus `normalizeEmail` and `normalizePhone`.
+  - Fixed scanner re-entrancy (`startScan`/`stopScan` lifecycle), poison-safe locking, panic-guarded FFI, and non-destructive `getDevices()` snapshots.
+- Replaced `airdrop_flutter` + cargokit with Dart build hooks (`hook/build.dart`, `@Native`, `native_toolchain_rust`); Flutter apps depend on `airdrop_dart` directly.
 
 ## 0.0.1
 
