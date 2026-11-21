@@ -73,8 +73,16 @@ external int airdropParseContinuity(Pointer<Uint8> data, int len);
 @Native<Uint32 Function(Pointer<Utf8>)>(symbol: 'airdrop_interface_scope_id')
 external int airdropInterfaceScopeId(Pointer<Utf8> ifname);
 
+@Native<Pointer<Utf8> Function(Pointer<Utf8>)>(
+  symbol: 'airdrop_interface_ipv6_link_local',
+)
+external Pointer<Utf8> airdropInterfaceIpv6LinkLocal(Pointer<Utf8> ifname);
+
 @Native<Pointer<Utf8> Function(Uint32, Uint32)>(symbol: 'airdrop_browse_mdns')
 external Pointer<Utf8> airdropBrowseMdns(int scopeId, int timeoutMs);
+
+@Native<Pointer<Utf8> Function(Uint32)>(symbol: 'airdrop_browse_p2p')
+external Pointer<Utf8> airdropBrowseP2p(int timeoutMs);
 
 @Native<Pointer<Utf8> Function(Pointer<Utf8>, Uint32, Uint16)>(
   symbol: 'airdrop_discover_peer',
@@ -105,6 +113,51 @@ external Pointer<Utf8> airdropSendFiles(
 );
 
 @Native<
+  Pointer<Utf8> Function(
+    Pointer<Utf8>,
+    Uint32,
+    Uint16,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+  )
+>(symbol: 'airdrop_send_urls')
+external Pointer<Utf8> airdropSendUrls(
+  Pointer<Utf8> addrV6,
+  int scopeId,
+  int port,
+  Pointer<Utf8> senderName,
+  Pointer<Utf8> urlsJson,
+);
+
+@Native<
+  Pointer<Void> Function(
+    Pointer<Utf8>,
+    Uint32,
+    Uint16,
+    Uint32,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+  )
+>(symbol: 'airdrop_send_files_start')
+external Pointer<Void> airdropSendFilesStart(
+  Pointer<Utf8> addrV6,
+  int scopeId,
+  int port,
+  int receiverFlags,
+  Pointer<Utf8> senderName,
+  Pointer<Utf8> pathsJson,
+);
+
+@Native<Pointer<Utf8> Function(Pointer<Void>)>(symbol: 'airdrop_send_poll')
+external Pointer<Utf8> airdropSendPoll(Pointer<Void> handle);
+
+@Native<Int32 Function(Pointer<Void>)>(symbol: 'airdrop_send_cancel')
+external int airdropSendCancel(Pointer<Void> handle);
+
+@Native<Void Function(Pointer<Void>)>(symbol: 'airdrop_send_free')
+external void airdropSendFree(Pointer<Void> handle);
+
+@Native<
   Pointer<Void> Function(
     Pointer<Utf8>,
     Uint32,
@@ -112,6 +165,7 @@ external Pointer<Utf8> airdropSendFiles(
     Pointer<Utf8>,
     Pointer<Utf8>,
     Pointer<Utf8>,
+    Int32,
     Int32,
   )
 >(symbol: 'airdrop_receiver_start')
@@ -123,6 +177,7 @@ external Pointer<Void> airdropReceiverStart(
   Pointer<Utf8> modelName,
   Pointer<Utf8> saveDir,
   int registerMdns,
+  int autoAccept,
 );
 
 @Native<Uint16 Function(Pointer<Void>)>(symbol: 'airdrop_receiver_port')
@@ -132,6 +187,15 @@ external int airdropReceiverPort(Pointer<Void> handle);
   symbol: 'airdrop_receiver_poll_events',
 )
 external Pointer<Utf8> airdropReceiverPollEvents(Pointer<Void> handle);
+
+@Native<Int32 Function(Pointer<Void>, Uint64, Int32)>(
+  symbol: 'airdrop_receiver_respond',
+)
+external int airdropReceiverRespond(
+  Pointer<Void> handle,
+  int requestId,
+  int accept,
+);
 
 @Native<Void Function(Pointer<Void>)>(symbol: 'airdrop_receiver_stop')
 external void airdropReceiverStop(Pointer<Void> handle);
@@ -150,6 +214,18 @@ external Pointer<Uint8> airdropBuildBleAdvertV3(
   int hashCount,
   Pointer<Uint32> outLen,
 );
+
+@Native<Pointer<Void> Function(Pointer<Uint8>, Pointer<Uint8>, Uint32)>(
+  symbol: 'airdrop_ble_advertiser_start',
+)
+external Pointer<Void> airdropBleAdvertiserStart(
+  Pointer<Uint8> tagPtr,
+  Pointer<Uint8> hashesPtr,
+  int hashCount,
+);
+
+@Native<Void Function(Pointer<Void>)>(symbol: 'airdrop_ble_advertiser_stop')
+external void airdropBleAdvertiserStop(Pointer<Void> handle);
 
 @Native<Void Function(Pointer<Utf8>)>(symbol: 'airdrop_string_free')
 external void airdropStringFree(Pointer<Utf8> ptr);

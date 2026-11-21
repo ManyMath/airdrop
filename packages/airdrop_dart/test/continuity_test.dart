@@ -67,6 +67,7 @@ void main() {
     expect(payload.emailHashHex, '5678');
     expect(payload.email2HashHex, '9abc');
     expect(payload.contactHashes, hasLength(4));
+    expect(payload.isAnonymous, isFalse);
   });
 
   test('AirdropPayload decodes modern v3 payload with 0x40 + rotating tag', () {
@@ -105,8 +106,113 @@ void main() {
     expect(AirdropPayload.fromMessage(wrongType), isNull);
   });
 
-  test('normalizeEmail and normalizePhone match Apple hashing inputs', () {
-    expect(normalizeEmail('  User@Example.COM  '), 'user@example.com');
-    expect(normalizePhone('+1 (555) 123-4567'), '15551234567');
-  });
+  test(
+    'normalizeEmail, normalizePhone, SHA-256 contact hashes, and encodeBleAdvertV3',
+    () {
+      expect(normalizeEmail('  User@Example.COM  '), 'user@example.com');
+      expect(normalizePhone('+1 (555) 123-4567'), '15551234567');
+
+      final emailHash = computeEmailHash('  User@Example.COM ');
+      final phoneHash = computePhoneHash('+1 (555) 123-4567');
+      expect(emailHash, hasLength(2));
+      expect(phoneHash, hasLength(2));
+      expect(emailHash, computeContactHash('user@example.com'));
+      expect(phoneHash, computeContactHash('15551234567'));
+
+      final anon = AirdropPayload.fromManufacturerData(
+        encodeBleAdvertV3(tag: Uint8List.fromList([0x01, 0x02, 0x03])),
+      )!;
+      expect(anon.isAnonymous, isTrue);
+
+      final encoded = encodeBleAdvertV3(
+        tag: Uint8List.fromList([0xca, 0xfe, 0x01]),
+        hashes: [emailHash, phoneHash],
+      );
+      final decoded = AirdropPayload.fromManufacturerData(encoded)!;
+      expect(decoded.version, 3);
+      expect(decoded.tagHex, 'cafe01');
+      expect(decoded.isAnonymous, isFalse);
+      expect(decoded.matchesHash(emailHash), isTrue);
+      expect(decoded.matchesEmail('user@example.com'), isTrue);
+      expect(decoded.matchesPhone('15551234567'), isTrue);
+      expect(decoded.matchesEmail('other@example.com'), isFalse);
+
+      expect(
+        () => encodeBleAdvertV3(tag: Uint8List.fromList([0x01, 0x02])),
+        throwsArgumentError,
+      );
+    },
+  );
+
+  test(
+    'NearbyInfo, ProximityPairing, NearbyAction, IBeacon decoders & BleDevice getters',
+    () {
+      final data = Uint8List.fromList([
+        // Nearby Info (0x10): len 5
+        0x10, 0x05, 0x5b, 0xe4, 0xaa, 0xbb, 0xcc,
+        // Proximity Pairing (0x07): len 6
+        0x07, 0x06, 0x01, 0x20, 0x14, 0x55, 0x99, 0x88,
+        // Nearby Action (0x0F): len 5
+        0x0f, 0x05, 0xc0, 0x09, 0x11, 0x22, 0x33,
+        // iBeacon (0x02): len 21
+        0x02, 0x15,
+        0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66,
+        0x77, 0x88,
+        0x99, 0xaa,
+        0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+        0x00, 0x01, // major 1
+        0x00, 0x02, // minor 2
+        0xc5, // -59 dBm signed int8
+      ]);
+
+      expect(ContinuityType.fromByte(0x02), ContinuityType.iBeacon);
+      expect(ContinuityType.fromByte(0x07), ContinuityType.proximityPairing);
+      expect(ContinuityType.fromByte(0x0f), ContinuityType.nearbyAction);
+      expect(ContinuityType.fromByte(0x12), ContinuityType.findMy);
+
+      final ni = NearbyInfoPayload.fromManufacturerData(data)!;
+      expect(ni.activityLevel, 0x0b);
+      expect(ni.statusFlags, 0x05);
+      expect(ni.actionFlags, ni.statusFlags);
+      expect(ni.primaryDevice, isTrue);
+      expect(ni.airdropReceivingEnabled, isTrue);
+      expect(ni.wifiEnabled, isTrue);
+      expect(ni.watchLocked, isTrue);
+      expect(ni.watchAutoUnlock, isTrue);
+      expect(ni.autoUnlockEnabled, isTrue);
+      expect(ni.authTagHex, 'aabbcc');
+
+      final noAirdrop = NearbyInfoPayload.fromMessage(
+        ContinuityMessage(
+          msgType: ContinuityType.nearbyInfo.value,
+          payload: Uint8List.fromList([0x0c, 0x40]),
+        ),
+      )!;
+      expect(noAirdrop.airdropReceivingEnabled, isFalse);
+      expect(noAirdrop.watchAutoUnlock, isTrue);
+
+      final pp = ProximityPairingPayload.fromManufacturerData(data)!;
+      expect(pp.prefix, 0x01);
+      expect(pp.deviceModel, 0x2014);
+      expect(pp.status, 0x55);
+      expect(pp.batteryBytes, Uint8List.fromList([0x99, 0x88]));
+
+      final na = NearbyActionPayload.fromManufacturerData(data)!;
+      expect(na.flags, 0xc0);
+      expect(na.actionType, 0x09);
+      expect(na.authTag, Uint8List.fromList([0x11, 0x22, 0x33]));
+
+      final ib = IBeaconPayload.fromManufacturerData(data)!;
+      expect(ib.uuid, '11223344-5566-7788-99aa-bbccddeeff00');
+      expect(ib.major, 1);
+      expect(ib.minor, 2);
+      expect(ib.txPower, -59);
+
+      final device = BleDevice(id: 'dev-1', manufacturerData: data);
+      expect(device.continuityMessages, hasLength(4));
+      expect(device.airdropPayload, isNull);
+      expect(device.nearbyInfo?.authTagHex, 'aabbcc');
+    },
+  );
 }

@@ -1,13 +1,20 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod ble_adv;
+#[cfg(target_os = "macos")]
+mod bonjour_macos;
 mod continuity;
 mod scanner;
 mod transfer;
 
+pub use ble_adv::{airdrop_ble_advertiser_start, airdrop_ble_advertiser_stop};
 pub use transfer::{
-    airdrop_browse_mdns, airdrop_build_ble_advert_v3, airdrop_bytes_free, airdrop_discover_peer,
-    airdrop_interface_scope_id, airdrop_receiver_poll_events, airdrop_receiver_port,
-    airdrop_receiver_start, airdrop_receiver_stop, airdrop_send_files, airdrop_string_free,
+    airdrop_browse_mdns, airdrop_browse_p2p, airdrop_build_ble_advert_v3, airdrop_bytes_free,
+    airdrop_discover_peer, airdrop_interface_ipv6_link_local, airdrop_interface_scope_id,
+    airdrop_receiver_poll_events, airdrop_receiver_port, airdrop_receiver_respond,
+    airdrop_receiver_start, airdrop_receiver_stop, airdrop_send_cancel, airdrop_send_files,
+    airdrop_send_files_start, airdrop_send_free, airdrop_send_poll, airdrop_send_urls,
+    airdrop_string_free,
 };
 
 use std::cell::RefCell;

@@ -3,26 +3,27 @@ use std::ffi::{c_char, c_int, CStr, CString};
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::Duration;
 
 use owly_airdrop::driver::mdns::Mdns;
-use owly_airdrop::driver::receiver::{Options as ReceiverOptions, Receiver, ReceiverEvent};
-use owly_airdrop::driver::sender::{Payload, Sender};
+use owly_airdrop::driver::receiver::{Options as ReceiverOptions, Receiver, ReceiverEvent, Request};
+use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
-use owly_airdrop::proto::ble::Advert;
 use owly_airdrop::proto::mdns::{BrowseEvent, Service, RECEIVER_FLAGS};
+use owly_airdrop::proto::messages::Offer;
 use owly_airdrop::proto::receiver::Config as ReceiverConfig;
 use owly_airdrop::proto::sender::{Config as SenderConfig, Outcome};
 use serde::Serialize;
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
+use crate::ble_adv::build_v3_payload_from_ptrs;
 use crate::{cstring_sanitized, set_last_error};
 
 static CRYPTO_INIT: Once = Once::new();
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static SHARED_RT: OnceLock<Runtime> = OnceLock::new();
 
 fn ensure_rustls_provider() {
     CRYPTO_INIT.call_once(|| {
@@ -30,23 +31,24 @@ fn ensure_rustls_provider() {
     });
 }
 
-fn new_rt() -> Result<Runtime, String> {
-    Builder::new_multi_thread()
+/// Returns the process-wide shared multi-threaded Tokio runtime.
+pub(crate) fn shared_rt() -> Result<&'static Runtime, String> {
+    if let Some(rt) = SHARED_RT.get() {
+        return Ok(rt);
+    }
+    let rt = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|e| format!("tokio runtime: {e}"))
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    let _ = SHARED_RT.set(rt);
+    Ok(SHARED_RT.get().expect("initialized runtime"))
 }
 
 fn next_service_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mixed = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let bytes = mixed.to_le_bytes();
-    bytes[..6].iter().map(|b| format!("{b:02x}")).collect()
+    let mut bytes = [0u8; 6];
+    let _ = getrandom::fill(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 unsafe fn read_c_str(ptr: *const c_char, label: &str) -> Result<String, String> {
@@ -67,6 +69,18 @@ fn into_c_json<T: Serialize>(value: &T) -> *mut c_char {
             std::ptr::null_mut()
         }
     }
+}
+
+unsafe fn parse_target_v6(
+    addr_v6: *const c_char,
+    scope_id: u32,
+    port: u16,
+) -> Result<SocketAddrV6, String> {
+    let ip_str = read_c_str(addr_v6, "addr_v6")?;
+    let ip: Ipv6Addr = ip_str
+        .parse()
+        .map_err(|e| format!("invalid IPv6 address {ip_str:?}: {e}"))?;
+    Ok(SocketAddrV6::new(ip, port, 0, scope_id))
 }
 
 #[derive(Serialize)]
@@ -90,12 +104,39 @@ struct DiscoverDto {
     model_name: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SendResultDto {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+}
+
+fn outcome_to_dto(outcome: Outcome) -> SendResultDto {
+    match outcome {
+        Outcome::Delivered => SendResultDto {
+            status: "delivered",
+            reason: None,
+        },
+        Outcome::Declined => SendResultDto {
+            status: "declined",
+            reason: None,
+        },
+        Outcome::Failed(reason) => SendResultDto {
+            status: "failed",
+            reason: Some(reason),
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AskFileDto {
+    name: String,
+    file_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    is_directory: bool,
 }
 
 #[derive(Serialize)]
@@ -109,6 +150,10 @@ struct ReceiverEventDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     sender_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    sender_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<AskFileDto>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     urls: Option<Vec<String>>,
@@ -118,14 +163,16 @@ struct ReceiverEventDto {
 
 /// Opaque handle to a running AirDrop HTTPS/mDNS receiver backed by `owly-airdrop`.
 pub struct AirdropReceiverHandle {
-    runtime: Runtime,
+    runtime: &'static Runtime,
     port: u16,
     events: Arc<Mutex<VecDeque<ReceiverEventDto>>>,
+    pending_requests: Arc<Mutex<HashMap<u64, Request>>>,
     stop_tx: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl AirdropReceiverHandle {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         bind_ip: Ipv6Addr,
         scope_id: u32,
@@ -134,9 +181,10 @@ impl AirdropReceiverHandle {
         model_name: String,
         save_dir: PathBuf,
         register_mdns: bool,
+        auto_accept: bool,
     ) -> Result<Self, String> {
         ensure_rustls_provider();
-        let runtime = new_rt()?;
+        let runtime = shared_rt()?;
         let identity = Identity::generate().map_err(|e| format!("tls identity: {e}"))?;
         let mut config = ReceiverConfig::new(computer_name.clone());
         config.model_name = model_name;
@@ -169,6 +217,9 @@ impl AirdropReceiverHandle {
 
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let events_buf = events.clone();
+        let pending_requests: Arc<Mutex<HashMap<u64, Request>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_buf = pending_requests.clone();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
         let task = runtime.spawn(async move {
@@ -185,37 +236,81 @@ impl AirdropReceiverHandle {
                                     id: None,
                                     peer: Some(peer.to_string()),
                                     sender_name: request.sender_computer_name,
+                                    sender_model: request.sender_model_name,
+                                    files: None,
                                     paths: None,
                                     urls: None,
                                     reason: None,
                                 },
                                 ReceiverEvent::Request(req) => {
-                                    let dto = ReceiverEventDto {
-                                        kind: "requestAccepted",
-                                        id: Some(req.id),
-                                        peer: Some(req.peer.to_string()),
-                                        sender_name: Some(req.ask.sender_computer_name.clone()),
+                                    let (files, urls) = match &req.ask.offer {
+                                        Offer::Files(list) => (
+                                            Some(
+                                                list.iter()
+                                                    .map(|f| AskFileDto {
+                                                        name: f.name.clone(),
+                                                        file_type: f.file_type.clone(),
+                                                        size: f.size,
+                                                        is_directory: f.is_directory,
+                                                    })
+                                                    .collect(),
+                                            ),
+                                            None,
+                                        ),
+                                        Offer::Urls(u) => (None, Some(u.clone())),
+                                    };
+                                    let req_id = req.id;
+                                    let peer = req.peer.to_string();
+                                    let sender_name = req.ask.sender_computer_name.clone();
+                                    let sender_model = (!req.ask.sender_model_name.is_empty())
+                                        .then(|| req.ask.sender_model_name.clone());
+
+                                    let kind = if auto_accept {
+                                        req.accept();
+                                        "requestAccepted"
+                                    } else {
+                                        pending_buf
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .insert(req_id, req);
+                                        "request"
+                                    };
+                                    ReceiverEventDto {
+                                        kind,
+                                        id: Some(req_id),
+                                        peer: Some(peer),
+                                        sender_name: Some(sender_name),
+                                        sender_model,
+                                        files,
+                                        paths: None,
+                                        urls,
+                                        reason: None,
+                                    }
+                                }
+                                ReceiverEvent::Withdrawn { id } => {
+                                    pending_buf
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&id);
+                                    ReceiverEventDto {
+                                        kind: "withdrawn",
+                                        id: Some(id),
+                                        peer: None,
+                                        sender_name: None,
+                                        sender_model: None,
+                                        files: None,
                                         paths: None,
                                         urls: None,
                                         reason: None,
-                                    };
-                                    req.accept();
-                                    dto
+                                    }
                                 }
-                                ReceiverEvent::Withdrawn { id } => ReceiverEventDto {
-                                    kind: "withdrawn",
-                                    id: Some(id),
-                                    peer: None,
-                                    sender_name: None,
-                                    paths: None,
-                                    urls: None,
-                                    reason: None,
-                                },
                                 ReceiverEvent::Urls { id, urls } => ReceiverEventDto {
                                     kind: "urls",
                                     id: Some(id),
                                     peer: None,
                                     sender_name: None,
+                                    sender_model: None,
+                                    files: None,
                                     paths: None,
                                     urls: Some(urls),
                                     reason: None,
@@ -225,21 +320,34 @@ impl AirdropReceiverHandle {
                                     id: Some(id),
                                     peer: None,
                                     sender_name: None,
+                                    sender_model: None,
+                                    files: None,
                                     paths: Some(
-                                        paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
+                                        paths
+                                            .into_iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect(),
                                     ),
                                     urls: None,
                                     reason: None,
                                 },
-                                ReceiverEvent::Failed { id, reason } => ReceiverEventDto {
-                                    kind: "failed",
-                                    id: Some(id),
-                                    peer: None,
-                                    sender_name: None,
-                                    paths: None,
-                                    urls: None,
-                                    reason: Some(reason),
-                                },
+                                ReceiverEvent::Failed { id, reason } => {
+                                    pending_buf
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&id);
+                                    ReceiverEventDto {
+                                        kind: "failed",
+                                        id: Some(id),
+                                        peer: None,
+                                        sender_name: None,
+                                        sender_model: None,
+                                        files: None,
+                                        paths: None,
+                                        urls: None,
+                                        reason: Some(reason),
+                                    }
+                                }
                             };
                             let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
                             if q.len() >= 256 {
@@ -252,6 +360,10 @@ impl AirdropReceiverHandle {
                 }
             }
             drop(rx);
+            pending_buf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
         });
 
@@ -259,6 +371,7 @@ impl AirdropReceiverHandle {
             runtime,
             port: actual_port,
             events,
+            pending_requests,
             stop_tx: Some(stop_tx),
             task: Some(task),
         })
@@ -270,6 +383,21 @@ impl AirdropReceiverHandle {
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect()
+    }
+
+    fn respond(&self, request_id: u64, accept: bool) -> Result<(), String> {
+        let req = self
+            .pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id)
+            .ok_or_else(|| format!("no pending request with id {request_id}"))?;
+        if accept {
+            req.accept();
+        } else {
+            req.decline();
+        }
+        Ok(())
     }
 
     fn stop(mut self) {
@@ -284,6 +412,90 @@ impl AirdropReceiverHandle {
     }
 }
 
+#[derive(Default)]
+struct SendTaskState {
+    accepted: bool,
+    sent_bytes: u64,
+    total_bytes: u64,
+    done: Option<SendResultDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SendPollDto {
+    accepted: bool,
+    sent_bytes: u64,
+    total_bytes: u64,
+    done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// Opaque handle to a streaming async AirDrop file send (`airdrop_send_files_start`).
+pub struct AirdropSendHandle {
+    state: Arc<Mutex<SendTaskState>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn browse_scope_sync(scope_id: u32, timeout_ms: u32) -> Result<Vec<MdnsPeerDto>, String> {
+    let rt = shared_rt()?;
+    rt.block_on(async move {
+        let mut browse = Mdns::new(scope_id)
+            .browse()
+            .await
+            .map_err(|e| format!("mDNS browse on scope {scope_id}: {e}"))?;
+        let mut found: HashMap<String, MdnsPeerDto> = HashMap::new();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms.max(50)));
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                maybe = browse.events.recv() => match maybe {
+                    Some(BrowseEvent::Found(f)) => {
+                        found.insert(
+                            f.instance.clone(),
+                            MdnsPeerDto {
+                                instance: f.instance,
+                                host: f.host,
+                                address: f.addr.to_string(),
+                                scope_id,
+                                port: f.port,
+                                flags: f.flags,
+                            },
+                        );
+                    }
+                    Some(BrowseEvent::Lost(id)) => {
+                        found.remove(&id);
+                    }
+                    None => break,
+                }
+            }
+        }
+        Ok(found.into_values().collect())
+    })
+}
+
+fn send_payload_blocking(
+    target: SocketAddrV6,
+    receiver_flags: u32,
+    sender_name: String,
+    payload: Payload,
+) -> Result<SendResultDto, String> {
+    ensure_rustls_provider();
+    let rt = shared_rt()?;
+    rt.block_on(async move {
+        let sender = Sender::new(SenderConfig::new(sender_name, next_service_id()))
+            .map_err(|e| format!("sender init: {e}"))?;
+        let outcome = sender
+            .send(target, &payload, receiver_flags, None)
+            .await
+            .map_err(|e| format!("send {target}: {e}"))?;
+        Ok(outcome_to_dto(outcome))
+    })
+}
+
 /// Resolve a network interface name (e.g. `"awdl0"`, `"lo"`, `"en0"`) to its
 /// numeric IPv6 scope ID (`if_nametoindex`), returning `0` on failure.
 ///
@@ -296,62 +508,151 @@ pub unsafe extern "C" fn airdrop_interface_scope_id(ifname: *const c_char) -> u3
         let Ok(name) = read_c_str(ifname, "ifname") else {
             return 0;
         };
+        let Ok(c) = CString::new(name) else {
+            return 0;
+        };
         #[cfg(unix)]
         {
-            let Ok(c) = CString::new(name) else {
-                return 0;
-            };
             libc::if_nametoindex(c.as_ptr())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = name;
+            windows_sys::Win32::NetworkManagement::IpHelper::if_nametoindex(c.as_ptr().cast())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = c;
             0
         }
     }))
     .unwrap_or(0)
 }
 
+/// Returns the first IPv6 link-local address (`fe80::/10`, without zone suffix)
+/// configured on `ifname`, or null on failure (`airdrop_string_free` frees).
+///
+/// # Safety
+///
+/// If non-null, `ifname` must point to a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn airdrop_interface_ipv6_link_local(ifname: *const c_char) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let name = read_c_str(ifname, "ifname")?;
+        #[cfg(unix)]
+        {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) != 0 {
+                return Err(format!("getifaddrs: {}", std::io::Error::last_os_error()));
+            }
+            struct FreeIfAddrs(*mut libc::ifaddrs);
+            impl Drop for FreeIfAddrs {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe { libc::freeifaddrs(self.0) };
+                    }
+                }
+            }
+            let _guard = FreeIfAddrs(ifap);
+
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                    let ifa_name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                    if ifa_name == name && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6 {
+                        let sin6 = std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>());
+                        let mut raw = sin6.sin6_addr.s6_addr;
+                        if raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80 {
+                            raw[2] = 0;
+                            raw[3] = 0;
+                        }
+                        let ip = Ipv6Addr::from(raw);
+                        if ip.is_unicast_link_local() {
+                            return Ok(ip.to_string());
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            Err(format!("no IPv6 link-local address on {name}"))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(format!(
+                "interface link-local lookup is only implemented on Unix (requested {name})"
+            ))
+        }
+    }));
+
+    match res {
+        Ok(Ok(ip)) => cstring_sanitized(&ip).into_raw(),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in airdrop_interface_ipv6_link_local");
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Browse `_airdrop._tcp` mDNS announcements on `scope_id` for `timeout_ms`
 /// milliseconds, returning a JSON array of peers (`airdrop_string_free` frees).
 #[no_mangle]
 pub extern "C" fn airdrop_browse_mdns(scope_id: u32, timeout_ms: u32) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| browse_scope_sync(scope_id, timeout_ms)));
+    match res {
+        Ok(Ok(peers)) => into_c_json(&peers),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in airdrop_browse_mdns");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Browse `_airdrop._tcp` over native peer-to-peer Wi-Fi / AWDL:
+/// - macOS: `libSystem` Bonjour `DNSServiceBrowse` with
+///   `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL`, which wakes `awdl0` rootless.
+/// - Linux/other Unix: browses the `awdl0` interface (`owly` daemon) via `owly-airdrop` mDNS.
+#[no_mangle]
+pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<MdnsPeerDto>, String> {
-        let rt = new_rt()?;
-        rt.block_on(async move {
-            let mut browse = Mdns::new(scope_id)
-                .browse()
-                .await
-                .map_err(|e| format!("mDNS browse on scope {scope_id}: {e}"))?;
-            let mut found: HashMap<String, MdnsPeerDto> = HashMap::new();
-            let deadline = tokio::time::Instant::now()
-                + Duration::from_millis(u64::from(timeout_ms.max(50)));
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    maybe = browse.events.recv() => match maybe {
-                        Some(BrowseEvent::Found(f)) => {
-                            found.insert(
-                                f.instance.clone(),
-                                MdnsPeerDto {
-                                    instance: f.instance,
-                                    host: f.host,
-                                    address: f.addr.to_string(),
-                                    scope_id,
-                                    port: f.port,
-                                    flags: f.flags,
-                                },
-                            );
-                        }
-                        Some(BrowseEvent::Lost(id)) => {
-                            found.remove(&id);
-                        }
-                        None => break,
-                    }
-                }
+        #[cfg(target_os = "macos")]
+        {
+            let rt = shared_rt()?;
+            let timeout = Duration::from_millis(u64::from(timeout_ms.max(50)));
+            let peers = rt.block_on(crate::bonjour_macos::browse_airdrop_p2p(timeout))?;
+            Ok(peers
+                .into_iter()
+                .map(|p| MdnsPeerDto {
+                    instance: p.instance,
+                    host: p.host,
+                    address: p.address.to_string(),
+                    scope_id: p.scope_id,
+                    port: p.port,
+                    flags: p.flags,
+                })
+                .collect())
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let awdl_c = CString::new("awdl0").expect("static");
+            let scope_id = unsafe { libc::if_nametoindex(awdl_c.as_ptr()) };
+            if scope_id == 0 {
+                return Err("awdl0 interface not found (start owly daemon first)".to_string());
             }
-            Ok(found.into_values().collect())
-        })
+            browse_scope_sync(scope_id, timeout_ms)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = timeout_ms;
+            Err("P2P/AWDL mDNS browse is not available on this OS".to_string())
+        }
     }));
 
     match res {
@@ -361,7 +662,7 @@ pub extern "C" fn airdrop_browse_mdns(scope_id: u32, timeout_ms: u32) -> *mut c_
             std::ptr::null_mut()
         }
         Err(_) => {
-            set_last_error("panic in airdrop_browse_mdns");
+            set_last_error("panic in airdrop_browse_p2p");
             std::ptr::null_mut()
         }
     }
@@ -380,12 +681,8 @@ pub unsafe extern "C" fn airdrop_discover_peer(
 ) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<DiscoverDto, String> {
         ensure_rustls_provider();
-        let ip_str = read_c_str(addr_v6, "addr_v6")?;
-        let ip: Ipv6Addr = ip_str
-            .parse()
-            .map_err(|e| format!("invalid IPv6 address {ip_str:?}: {e}"))?;
-        let target = SocketAddrV6::new(ip, port, 0, scope_id);
-        let rt = new_rt()?;
+        let target = parse_target_v6(addr_v6, scope_id, port)?;
+        let rt = shared_rt()?;
         rt.block_on(async move {
             let sender = Sender::new(SenderConfig::new("airdrop_dart", next_service_id()))
                 .map_err(|e| format!("sender init: {e}"))?;
@@ -437,11 +734,7 @@ pub unsafe extern "C" fn airdrop_send_files(
     paths_json: *const c_char,
 ) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<SendResultDto, String> {
-        ensure_rustls_provider();
-        let ip_str = read_c_str(addr_v6, "addr_v6")?;
-        let ip: Ipv6Addr = ip_str
-            .parse()
-            .map_err(|e| format!("invalid IPv6 address {ip_str:?}: {e}"))?;
+        let target = parse_target_v6(addr_v6, scope_id, port)?;
         let sender_name = read_c_str(sender_name, "sender_name")?;
         let paths_raw = read_c_str(paths_json, "paths_json")?;
         let paths: Vec<PathBuf> = serde_json::from_str(&paths_raw)
@@ -449,31 +742,7 @@ pub unsafe extern "C" fn airdrop_send_files(
         if paths.is_empty() {
             return Err("paths list must not be empty".to_string());
         }
-
-        let target = SocketAddrV6::new(ip, port, 0, scope_id);
-        let rt = new_rt()?;
-        rt.block_on(async move {
-            let sender = Sender::new(SenderConfig::new(sender_name, next_service_id()))
-                .map_err(|e| format!("sender init: {e}"))?;
-            let outcome = sender
-                .send(target, &Payload::Files(paths), receiver_flags, None)
-                .await
-                .map_err(|e| format!("send {target}: {e}"))?;
-            Ok(match outcome {
-                Outcome::Delivered => SendResultDto {
-                    status: "delivered",
-                    reason: None,
-                },
-                Outcome::Declined => SendResultDto {
-                    status: "declined",
-                    reason: None,
-                },
-                Outcome::Failed(reason) => SendResultDto {
-                    status: "failed",
-                    reason: Some(reason),
-                },
-            })
-        })
+        send_payload_blocking(target, receiver_flags, sender_name, Payload::Files(paths))
     }));
 
     match res {
@@ -489,8 +758,202 @@ pub unsafe extern "C" fn airdrop_send_files(
     }
 }
 
+/// Send URLs to an AirDrop receiver (`POST /Ask`), returning JSON `{status, reason?}`
+/// (`airdrop_string_free`).
+///
+/// # Safety
+///
+/// `addr_v6`, `sender_name`, and `urls_json` must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn airdrop_send_urls(
+    addr_v6: *const c_char,
+    scope_id: u32,
+    port: u16,
+    sender_name: *const c_char,
+    urls_json: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<SendResultDto, String> {
+        let target = parse_target_v6(addr_v6, scope_id, port)?;
+        let sender_name = read_c_str(sender_name, "sender_name")?;
+        let urls_raw = read_c_str(urls_json, "urls_json")?;
+        let urls: Vec<String> = serde_json::from_str(&urls_raw)
+            .map_err(|e| format!("invalid urls_json array: {e}"))?;
+        if urls.is_empty() {
+            return Err("urls list must not be empty".to_string());
+        }
+        send_payload_blocking(target, RECEIVER_FLAGS, sender_name, Payload::Urls(urls))
+    }));
+
+    match res {
+        Ok(Ok(dto)) => into_c_json(&dto),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in airdrop_send_urls");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Starts a background AirDrop file send returning a pollable/cancellable handle.
+///
+/// # Safety
+///
+/// `addr_v6`, `sender_name`, and `paths_json` must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn airdrop_send_files_start(
+    addr_v6: *const c_char,
+    scope_id: u32,
+    port: u16,
+    receiver_flags: u32,
+    sender_name: *const c_char,
+    paths_json: *const c_char,
+) -> *mut AirdropSendHandle {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<AirdropSendHandle, String> {
+        ensure_rustls_provider();
+        let target = parse_target_v6(addr_v6, scope_id, port)?;
+        let sender_name = read_c_str(sender_name, "sender_name")?;
+        let paths_raw = read_c_str(paths_json, "paths_json")?;
+        let paths: Vec<PathBuf> = serde_json::from_str(&paths_raw)
+            .map_err(|e| format!("invalid paths_json array: {e}"))?;
+        if paths.is_empty() {
+            return Err("paths list must not be empty".to_string());
+        }
+
+        let rt = shared_rt()?;
+        let state = Arc::new(Mutex::new(SendTaskState::default()));
+        let state_bg = state.clone();
+
+        let task = rt.spawn(async move {
+            let sender = match Sender::new(SenderConfig::new(sender_name, next_service_id())) {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    st.done = Some(SendResultDto {
+                        status: "failed",
+                        reason: Some(format!("sender init: {e}")),
+                    });
+                    return;
+                }
+            };
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<SenderEvent>();
+            let state_prog = state_bg.clone();
+            let prog_task = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    let mut st = state_prog.lock().unwrap_or_else(|e| e.into_inner());
+                    match ev {
+                        SenderEvent::Accepted => st.accepted = true,
+                        SenderEvent::Progress(p) => {
+                            st.sent_bytes = p.sent;
+                            st.total_bytes = p.total;
+                        }
+                    }
+                }
+            });
+
+            let result = match sender
+                .send(target, &Payload::Files(paths), receiver_flags, Some(ev_tx))
+                .await
+            {
+                Ok(outcome) => outcome_to_dto(outcome),
+                Err(e) => SendResultDto {
+                    status: "failed",
+                    reason: Some(format!("send {target}: {e}")),
+                },
+            };
+            let _ = prog_task.await;
+            let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+            st.done = Some(result);
+        });
+
+        Ok(AirdropSendHandle {
+            state,
+            task: Mutex::new(Some(task)),
+        })
+    }));
+
+    match res {
+        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in airdrop_send_files_start");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Returns current progress JSON `{accepted, sentBytes, totalBytes, done, status?, reason?}`
+/// (`airdrop_string_free` frees).
+#[no_mangle]
+pub extern "C" fn airdrop_send_poll(handle: *mut AirdropSendHandle) -> *mut c_char {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        set_last_error("null send handle");
+        return std::ptr::null_mut();
+    };
+    let dto = {
+        let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+        SendPollDto {
+            accepted: st.accepted,
+            sent_bytes: st.sent_bytes,
+            total_bytes: st.total_bytes,
+            done: st.done.is_some(),
+            status: st.done.as_ref().map(|d| d.status),
+            reason: st.done.as_ref().and_then(|d| d.reason.clone()),
+        }
+    };
+    into_c_json(&dto)
+}
+
+/// Cancels an in-flight background send (`0` on success, `-1` on null handle).
+#[no_mangle]
+pub extern "C" fn airdrop_send_cancel(handle: *mut AirdropSendHandle) -> c_int {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        set_last_error("null send handle");
+        return -1;
+    };
+    if let Some(task) = handle.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        task.abort();
+    }
+    let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.done.is_none() {
+        st.done = Some(SendResultDto {
+            status: "cancelled",
+            reason: Some("cancelled by caller".to_string()),
+        });
+    }
+    0
+}
+
+/// Stops (if still running) and frees an [`AirdropSendHandle`].
+///
+/// # Safety
+///
+/// `handle` must be null or a pointer returned by `airdrop_send_files_start` and
+/// not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn airdrop_send_free(handle: *mut AirdropSendHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let handle = Box::from_raw(handle);
+        if let Some(task) = handle.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            task.abort();
+        }
+        drop(handle);
+    }));
+}
+
 /// Start an AirDrop TLS receiver (and optional mDNS registration) in the
 /// background. Returns null on error (call `airdrop_last_error`).
+///
+/// When `auto_accept` is `0`, incoming requests are held in `ASK-3` pending state
+/// until `airdrop_receiver_respond` accepts or declines them.
 ///
 /// # Safety
 ///
@@ -505,6 +968,7 @@ pub unsafe extern "C" fn airdrop_receiver_start(
     model_name: *const c_char,
     save_dir: *const c_char,
     register_mdns: c_int,
+    auto_accept: c_int,
 ) -> *mut AirdropReceiverHandle {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<AirdropReceiverHandle, String> {
         let ip_str = read_c_str(bind_v6, "bind_v6")?;
@@ -522,6 +986,7 @@ pub unsafe extern "C" fn airdrop_receiver_start(
             model_name,
             save_dir,
             register_mdns != 0,
+            auto_accept != 0,
         )
     }));
 
@@ -564,6 +1029,31 @@ pub extern "C" fn airdrop_receiver_poll_events(handle: *mut AirdropReceiverHandl
     }
 }
 
+/// Respond to a pending `request` event emitted when `auto_accept == 0`.
+/// Returns `0` on success, `-1` if null or `request_id` is not pending.
+#[no_mangle]
+pub extern "C" fn airdrop_receiver_respond(
+    handle: *mut AirdropReceiverHandle,
+    request_id: u64,
+    accept: c_int,
+) -> c_int {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        set_last_error("null receiver handle");
+        return -1;
+    };
+    match catch_unwind(AssertUnwindSafe(|| handle.respond(request_id, accept != 0))) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("panic in airdrop_receiver_respond");
+            -1
+        }
+    }
+}
+
 /// Stop and free an [`AirdropReceiverHandle`].
 #[no_mangle]
 pub extern "C" fn airdrop_receiver_stop(handle: *mut AirdropReceiverHandle) {
@@ -597,26 +1087,7 @@ pub unsafe extern "C" fn airdrop_build_ble_advert_v3(
         return std::ptr::null_mut();
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let mut tag = [0u8; 3];
-        if !tag_ptr.is_null() {
-            tag.copy_from_slice(std::slice::from_raw_parts(tag_ptr, 3));
-        }
-        let mut hashes = [[0u8; 2]; 4];
-        let count = (hash_count as usize).min(4);
-        if !hashes_ptr.is_null() && count > 0 {
-            let raw = std::slice::from_raw_parts(hashes_ptr, count * 2);
-            for (slot, chunk) in hashes.iter_mut().zip(raw.chunks_exact(2)) {
-                slot.copy_from_slice(chunk);
-            }
-        }
-        let data = Advert {
-            tag,
-            apple_id: hashes[0],
-            phone: hashes[1],
-            email: hashes[2],
-            email2: hashes[3],
-        }
-        .manufacturer_data();
+        let data = build_v3_payload_from_ptrs(tag_ptr, hashes_ptr, hash_count);
         let mut boxed = data.into_boxed_slice();
         let ptr = boxed.as_mut_ptr();
         let len = boxed.len() as u32;
@@ -638,7 +1109,9 @@ pub unsafe extern "C" fn airdrop_build_ble_advert_v3(
 }
 
 /// Free a C string returned by this library (`airdrop_browse_mdns`,
-/// `airdrop_discover_peer`, `airdrop_send_files`, `airdrop_receiver_poll_events`).
+/// `airdrop_browse_p2p`, `airdrop_interface_ipv6_link_local`,
+/// `airdrop_discover_peer`, `airdrop_send_files`, `airdrop_send_urls`,
+/// `airdrop_send_poll`, `airdrop_receiver_poll_events`).
 ///
 /// # Safety
 ///
@@ -668,11 +1141,19 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
+    fn take_json(ptr: *mut c_char) -> serde_json::Value {
+        assert!(!ptr.is_null());
+        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        unsafe { airdrop_string_free(ptr) };
+        serde_json::from_str(&s).unwrap()
+    }
+
     #[test]
-    fn scope_id_handles_loopback_and_missing() {
+    fn scope_id_and_link_local_handle_missing() {
         let missing = CString::new("nonexistent-iface-999").unwrap();
         assert_eq!(unsafe { airdrop_interface_scope_id(missing.as_ptr()) }, 0);
         assert_eq!(unsafe { airdrop_interface_scope_id(std::ptr::null()) }, 0);
+        assert!(unsafe { airdrop_interface_ipv6_link_local(missing.as_ptr()) }.is_null());
 
         #[cfg(target_os = "linux")]
         {
@@ -721,17 +1202,14 @@ mod tests {
                 r_model.as_ptr(),
                 save_dir.as_ptr(),
                 0,
+                1,
             )
         };
         assert!(!recv.is_null());
         let port = airdrop_receiver_port(recv);
         assert_ne!(port, 0);
 
-        let disc_ptr = unsafe { airdrop_discover_peer(bind.as_ptr(), 0, port) };
-        assert!(!disc_ptr.is_null());
-        let disc_json = unsafe { CStr::from_ptr(disc_ptr) }.to_str().unwrap().to_string();
-        unsafe { airdrop_string_free(disc_ptr) };
-        let disc_val: serde_json::Value = serde_json::from_str(&disc_json).unwrap();
+        let disc_val = take_json(unsafe { airdrop_discover_peer(bind.as_ptr(), 0, port) });
         assert_eq!(disc_val["found"], true);
         assert_eq!(disc_val["computerName"], "DartDrop Receiver");
 
@@ -740,7 +1218,7 @@ mod tests {
             serde_json::to_string(&vec![file_path.to_str().unwrap()]).unwrap(),
         )
         .unwrap();
-        let send_ptr = unsafe {
+        let send_val = take_json(unsafe {
             airdrop_send_files(
                 bind.as_ptr(),
                 0,
@@ -749,19 +1227,144 @@ mod tests {
                 s_name.as_ptr(),
                 paths_json.as_ptr(),
             )
-        };
-        assert!(!send_ptr.is_null());
-        let send_json = unsafe { CStr::from_ptr(send_ptr) }.to_str().unwrap().to_string();
-        unsafe { airdrop_string_free(send_ptr) };
-        let send_val: serde_json::Value = serde_json::from_str(&send_json).unwrap();
+        });
         assert_eq!(send_val["status"], "delivered");
 
-        let ev_ptr = airdrop_receiver_poll_events(recv);
-        assert!(!ev_ptr.is_null());
-        let ev_json = unsafe { CStr::from_ptr(ev_ptr) }.to_str().unwrap().to_string();
-        unsafe { airdrop_string_free(ev_ptr) };
-        assert!(ev_json.contains("received"), "events: {ev_json}");
+        let ev_val = take_json(airdrop_receiver_poll_events(recv));
+        let evs = ev_val.as_array().unwrap();
+        assert!(evs.iter().any(|e| e["kind"] == "received"));
         assert_eq!(std::fs::read(tmp_recv.path().join("hello.txt")).unwrap(), payload);
+
+        airdrop_receiver_stop(recv);
+    }
+
+    #[test]
+    fn interactive_ask_accept_decline_urls_and_streaming_progress() {
+        let tmp_recv = tempfile::tempdir().unwrap();
+        let tmp_send = tempfile::tempdir().unwrap();
+        let file_path = tmp_send.path().join("streamed.bin");
+        let payload = vec![0x5A; 32 * 1024];
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let bind = CString::new("::1").unwrap();
+        let r_name = CString::new("Interactive Rx").unwrap();
+        let r_model = CString::new("RustBox").unwrap();
+        let save_dir = CString::new(tmp_recv.path().to_str().unwrap()).unwrap();
+
+        let recv = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                r_name.as_ptr(),
+                r_model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                0, // auto_accept = false
+            )
+        };
+        assert!(!recv.is_null());
+        let port = airdrop_receiver_port(recv);
+        let s_name = CString::new("Streaming Tx").unwrap();
+
+        // 1. Streaming file send + interactive accept
+        let paths_json = CString::new(
+            serde_json::to_string(&vec![file_path.to_str().unwrap()]).unwrap(),
+        )
+        .unwrap();
+        let send_handle = unsafe {
+            airdrop_send_files_start(
+                bind.as_ptr(),
+                0,
+                port,
+                RECEIVER_FLAGS,
+                s_name.as_ptr(),
+                paths_json.as_ptr(),
+            )
+        };
+        assert!(!send_handle.is_null());
+
+        let mut accepted_req = false;
+        let mut final_poll = serde_json::Value::Null;
+        for _ in 0..200 {
+            let ev_val = take_json(airdrop_receiver_poll_events(recv));
+            for ev in ev_val.as_array().unwrap() {
+                if ev["kind"] == "request" && !accepted_req {
+                    let req_id = ev["id"].as_u64().unwrap();
+                    assert_eq!(ev["files"][0]["name"], "streamed.bin");
+                    assert_eq!(airdrop_receiver_respond(recv, req_id, 1), 0);
+                    accepted_req = true;
+                }
+            }
+            let p = take_json(airdrop_send_poll(send_handle));
+            if p["done"] == true {
+                final_poll = p;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        unsafe { airdrop_send_free(send_handle) };
+        assert!(accepted_req);
+        assert_eq!(final_poll["done"], true);
+        assert_eq!(final_poll["status"], "delivered");
+        assert_eq!(std::fs::read(tmp_recv.path().join("streamed.bin")).unwrap(), payload);
+
+        // 2. Interactive decline
+        let decline_handle = unsafe {
+            airdrop_send_files_start(
+                bind.as_ptr(),
+                0,
+                port,
+                RECEIVER_FLAGS,
+                s_name.as_ptr(),
+                paths_json.as_ptr(),
+            )
+        };
+        let mut declined_req = false;
+        let mut decline_poll = serde_json::Value::Null;
+        for _ in 0..200 {
+            let ev_val = take_json(airdrop_receiver_poll_events(recv));
+            for ev in ev_val.as_array().unwrap() {
+                if ev["kind"] == "request" && !declined_req {
+                    let req_id = ev["id"].as_u64().unwrap();
+                    assert_eq!(airdrop_receiver_respond(recv, req_id, 0), 0);
+                    declined_req = true;
+                }
+            }
+            let p = take_json(airdrop_send_poll(decline_handle));
+            if p["done"] == true {
+                decline_poll = p;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        unsafe { airdrop_send_free(decline_handle) };
+        assert!(declined_req);
+        assert_eq!(decline_poll["status"], "declined");
+
+        // 3. URL share (needs receiver response thread while blocking send_urls waits)
+        let urls_json =
+            CString::new(r#"["https://git.manymath.com/sneurlax/airdrop"]"#).unwrap();
+        let recv_addr = recv as usize;
+        let respond_thread = std::thread::spawn(move || {
+            let r_ptr = recv_addr as *mut AirdropReceiverHandle;
+            for _ in 0..100 {
+                let ev_val = take_json(airdrop_receiver_poll_events(r_ptr));
+                for ev in ev_val.as_array().unwrap() {
+                    if ev["kind"] == "request" {
+                        let req_id = ev["id"].as_u64().unwrap();
+                        assert_eq!(airdrop_receiver_respond(r_ptr, req_id, 1), 0);
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let url_val = take_json(unsafe {
+            airdrop_send_urls(bind.as_ptr(), 0, port, s_name.as_ptr(), urls_json.as_ptr())
+        });
+        respond_thread.join().unwrap();
+        assert_eq!(url_val["status"], "delivered");
 
         airdrop_receiver_stop(recv);
     }

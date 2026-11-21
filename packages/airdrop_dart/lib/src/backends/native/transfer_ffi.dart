@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
@@ -36,10 +37,50 @@ String _takeJsonString(Pointer<Utf8> ptr, String op) {
   }
 }
 
+List<AirdropPeer> _decodePeers(String raw) {
+  final decoded = jsonDecode(raw) as List<dynamic>;
+  return decoded.map((item) {
+    final m = item as Map<String, dynamic>;
+    return AirdropPeer(
+      instance: m['instance'] as String,
+      host: m['host'] as String,
+      address: m['address'] as String,
+      scopeId: (m['scopeId'] as num).toInt(),
+      port: (m['port'] as num).toInt(),
+      flags: (m['flags'] as num).toInt(),
+    );
+  }).toList();
+}
+
+AirdropSendResult _decodeSendResult(Map<String, dynamic> m) {
+  final status = switch (m['status'] as String?) {
+    'delivered' => AirdropSendStatus.delivered,
+    'declined' => AirdropSendStatus.declined,
+    'cancelled' => AirdropSendStatus.cancelled,
+    _ => AirdropSendStatus.failed,
+  };
+  return AirdropSendResult(status: status, reason: m['reason'] as String?);
+}
+
 int interfaceScopeId(String interfaceName) {
   final cName = interfaceName.toNativeUtf8();
   try {
     return airdropInterfaceScopeId(cName);
+  } finally {
+    malloc.free(cName);
+  }
+}
+
+String? interfaceLinkLocalIpv6(String interfaceName) {
+  final cName = interfaceName.toNativeUtf8();
+  try {
+    final ptr = airdropInterfaceIpv6LinkLocal(cName);
+    if (ptr == nullptr) return null;
+    try {
+      return ptr.toDartString();
+    } finally {
+      airdropStringFree(ptr);
+    }
   } finally {
     malloc.free(cName);
   }
@@ -55,18 +96,15 @@ Future<List<AirdropPeer>> browseMdns({
       airdropBrowseMdns(scopeId, ms),
       'airdrop_browse_mdns',
     );
-    final decoded = jsonDecode(raw) as List<dynamic>;
-    return decoded.map((item) {
-      final m = item as Map<String, dynamic>;
-      return AirdropPeer(
-        instance: m['instance'] as String,
-        host: m['host'] as String,
-        address: m['address'] as String,
-        scopeId: (m['scopeId'] as num).toInt(),
-        port: (m['port'] as num).toInt(),
-        flags: (m['flags'] as num).toInt(),
-      );
-    }).toList();
+    return _decodePeers(raw);
+  });
+}
+
+Future<List<AirdropPeer>> browseP2p({required Duration timeout}) {
+  final ms = timeout.inMilliseconds.clamp(50, 60000);
+  return Isolate.run(() {
+    final raw = _takeJsonString(airdropBrowseP2p(ms), 'airdrop_browse_p2p');
+    return _decodePeers(raw);
   });
 }
 
@@ -111,13 +149,7 @@ Future<AirdropSendResult> sendFiles({
         airdropSendFiles(cAddr, scopeId, port, receiverFlags, cSender, cPaths),
         'airdrop_send_files',
       );
-      final m = jsonDecode(raw) as Map<String, dynamic>;
-      final status = switch (m['status'] as String) {
-        'delivered' => AirdropSendStatus.delivered,
-        'declined' => AirdropSendStatus.declined,
-        _ => AirdropSendStatus.failed,
-      };
-      return AirdropSendResult(status: status, reason: m['reason'] as String?);
+      return _decodeSendResult(jsonDecode(raw) as Map<String, dynamic>);
     } finally {
       malloc.free(cAddr);
       malloc.free(cSender);
@@ -126,17 +158,163 @@ Future<AirdropSendResult> sendFiles({
   });
 }
 
-Uint8List buildBleAdvertV3({
-  required Uint8List tag,
-  required List<Uint8List> hashes,
+Future<AirdropSendResult> sendUrls({
+  required String address,
+  required int scopeId,
+  required int port,
+  required String senderName,
+  required List<String> urls,
 }) {
+  return Isolate.run(() {
+    final cAddr = address.toNativeUtf8();
+    final cSender = senderName.toNativeUtf8();
+    final cUrls = jsonEncode(urls).toNativeUtf8();
+    try {
+      final raw = _takeJsonString(
+        airdropSendUrls(cAddr, scopeId, port, cSender, cUrls),
+        'airdrop_send_urls',
+      );
+      return _decodeSendResult(jsonDecode(raw) as Map<String, dynamic>);
+    } finally {
+      malloc.free(cAddr);
+      malloc.free(cSender);
+      malloc.free(cUrls);
+    }
+  });
+}
+
+class _FfiAirdropSendTask implements AirdropSendTask {
+  _FfiAirdropSendTask(this._handle);
+
+  Pointer<Void> _handle;
+  AirdropSendProgress _last = const AirdropSendProgress(
+    accepted: false,
+    sentBytes: 0,
+    totalBytes: 0,
+    done: false,
+  );
+
+  @override
+  AirdropSendProgress poll() {
+    if (_handle == nullptr) return _last;
+    final raw = _takeJsonString(airdropSendPoll(_handle), 'airdrop_send_poll');
+    final m = jsonDecode(raw) as Map<String, dynamic>;
+    final done = m['done'] as bool;
+    final progress = AirdropSendProgress(
+      accepted: m['accepted'] as bool,
+      sentBytes: (m['sentBytes'] as num).toInt(),
+      totalBytes: (m['totalBytes'] as num).toInt(),
+      done: done,
+      result: done ? _decodeSendResult(m) : null,
+    );
+    _last = progress;
+    return progress;
+  }
+
+  @override
+  Stream<AirdropSendProgress> progressStream({
+    Duration pollInterval = const Duration(milliseconds: 50),
+  }) {
+    late final StreamController<AirdropSendProgress> controller;
+    var canceled = false;
+    controller = StreamController<AirdropSendProgress>(
+      onListen: () async {
+        try {
+          while (!canceled) {
+            final snap = poll();
+            if (canceled) break;
+            controller.add(snap);
+            if (snap.done) break;
+            await Future<void>.delayed(pollInterval);
+          }
+        } finally {
+          await controller.close();
+        }
+      },
+      onCancel: () {
+        canceled = true;
+      },
+    );
+    return controller.stream;
+  }
+
+  @override
+  Future<AirdropSendResult> get result async {
+    await for (final snap in progressStream()) {
+      if (snap.done) {
+        return snap.result!;
+      }
+    }
+    return _last.result ??
+        const AirdropSendResult(
+          status: AirdropSendStatus.failed,
+          reason: 'send handle disposed',
+        );
+  }
+
+  @override
+  void cancel() {
+    if (_handle != nullptr) {
+      airdropSendCancel(_handle);
+    }
+  }
+
+  @override
+  void dispose() {
+    final handle = _handle;
+    if (handle == nullptr) return;
+    _handle = nullptr;
+    airdropSendFree(handle);
+  }
+}
+
+Future<AirdropSendTask> startSendFiles({
+  required String address,
+  required int scopeId,
+  required int port,
+  required int receiverFlags,
+  required String senderName,
+  required List<String> paths,
+}) async {
+  final addr = await Isolate.run(() {
+    final cAddr = address.toNativeUtf8();
+    final cSender = senderName.toNativeUtf8();
+    final cPaths = jsonEncode(paths).toNativeUtf8();
+    try {
+      final handle = airdropSendFilesStart(
+        cAddr,
+        scopeId,
+        port,
+        receiverFlags,
+        cSender,
+        cPaths,
+      );
+      if (handle == nullptr) {
+        throw AirdropException(
+          'airdrop_send_files_start failed: ${_lastError()}',
+        );
+      }
+      return handle.address;
+    } finally {
+      malloc.free(cAddr);
+      malloc.free(cSender);
+      malloc.free(cPaths);
+    }
+  });
+  return _FfiAirdropSendTask(Pointer<Void>.fromAddress(addr));
+}
+
+T _withNativeTagAndHashes<T>(
+  Uint8List tag,
+  List<Uint8List> hashes,
+  T Function(Pointer<Uint8> cTag, Pointer<Uint8> cHashes, int count) callback,
+) {
   if (tag.length != 3) {
     throw ArgumentError.value(tag.length, 'tag', 'must be 3 bytes');
   }
   final cTag = malloc<Uint8>(3);
   final count = hashes.length.clamp(0, 4);
   final cHashes = count == 0 ? nullptr : malloc<Uint8>(count * 2);
-  final outLen = malloc<Uint32>(1);
   try {
     cTag.asTypedList(3).setAll(0, tag);
     if (count > 0) {
@@ -153,23 +331,71 @@ Uint8List buildBleAdvertV3({
         flat[i * 2 + 1] = hashes[i][1];
       }
     }
-    final ptr = airdropBuildBleAdvertV3(cTag, cHashes, count, outLen);
-    if (ptr == nullptr) {
-      throw AirdropException(
-        'airdrop_build_ble_advert_v3 failed: ${_lastError()}',
-      );
-    }
-    final len = outLen.value;
-    try {
-      return Uint8List.fromList(ptr.asTypedList(len));
-    } finally {
-      airdropBytesFree(ptr, len);
-    }
+    return callback(cTag, cHashes, count);
   } finally {
     malloc.free(cTag);
     if (cHashes != nullptr) malloc.free(cHashes);
-    malloc.free(outLen);
   }
+}
+
+Uint8List buildBleAdvertV3({
+  required Uint8List tag,
+  required List<Uint8List> hashes,
+}) {
+  return _withNativeTagAndHashes(tag, hashes, (cTag, cHashes, count) {
+    final outLen = malloc<Uint32>(1);
+    try {
+      final ptr = airdropBuildBleAdvertV3(cTag, cHashes, count, outLen);
+      if (ptr == nullptr) {
+        throw AirdropException(
+          'airdrop_build_ble_advert_v3 failed: ${_lastError()}',
+        );
+      }
+      final len = outLen.value;
+      try {
+        return Uint8List.fromList(ptr.asTypedList(len));
+      } finally {
+        airdropBytesFree(ptr, len);
+      }
+    } finally {
+      malloc.free(outLen);
+    }
+  });
+}
+
+class _FfiBleAdvertiser implements AirdropBleAdvertiser {
+  _FfiBleAdvertiser(this._handle);
+
+  Pointer<Void> _handle;
+
+  @override
+  Future<void> stop() async {
+    final handle = _handle;
+    if (handle == nullptr) return;
+    _handle = nullptr;
+    await Isolate.run(() => airdropBleAdvertiserStop(handle));
+  }
+}
+
+Future<AirdropBleAdvertiser> startBleWakeAdvert({
+  required Uint8List tag,
+  required List<Uint8List> hashes,
+}) async {
+  // Validate synchronously up front before spawning the background isolate.
+  final tagCopy = Uint8List.fromList(tag);
+  final hashesCopy = hashes.map((h) => Uint8List.fromList(h)).toList();
+  final addr = await Isolate.run(() {
+    return _withNativeTagAndHashes(tagCopy, hashesCopy, (cTag, cHashes, count) {
+      final handle = airdropBleAdvertiserStart(cTag, cHashes, count);
+      if (handle == nullptr) {
+        throw AirdropException(
+          'airdrop_ble_advertiser_start failed: ${_lastError()}',
+        );
+      }
+      return handle.address;
+    });
+  });
+  return _FfiBleAdvertiser(Pointer<Void>.fromAddress(addr));
 }
 
 class _FfiAirdropReceiver implements AirdropReceiver {
@@ -178,6 +404,7 @@ class _FfiAirdropReceiver implements AirdropReceiver {
   Pointer<Void> _handle;
   @override
   final int port;
+  bool _stopped = false;
 
   @override
   List<AirdropReceiveEvent> pollEvents() {
@@ -189,11 +416,25 @@ class _FfiAirdropReceiver implements AirdropReceiver {
     final list = jsonDecode(raw) as List<dynamic>;
     return list.map((item) {
       final m = item as Map<String, dynamic>;
+      final rawFiles = m['files'] as List<dynamic>?;
+      final files = rawFiles == null
+          ? const <AirdropAskFile>[]
+          : rawFiles.map((f) {
+              final fm = f as Map<String, dynamic>;
+              return AirdropAskFile(
+                name: fm['name'] as String,
+                fileType: fm['fileType'] as String,
+                size: (fm['size'] as num?)?.toInt(),
+                isDirectory: fm['isDirectory'] as bool,
+              );
+            }).toList();
       return AirdropReceiveEvent(
         kind: m['kind'] as String,
         id: (m['id'] as num?)?.toInt(),
         peer: m['peer'] as String?,
         senderName: m['senderName'] as String?,
+        senderModel: m['senderModel'] as String?,
+        files: files,
         paths: (m['paths'] as List<dynamic>?)?.cast<String>() ?? const [],
         urls: (m['urls'] as List<dynamic>?)?.cast<String>() ?? const [],
         reason: m['reason'] as String?,
@@ -202,7 +443,48 @@ class _FfiAirdropReceiver implements AirdropReceiver {
   }
 
   @override
+  Stream<AirdropReceiveEvent> eventsStream({
+    Duration pollInterval = const Duration(milliseconds: 50),
+  }) {
+    late final StreamController<AirdropReceiveEvent> controller;
+    var canceled = false;
+    controller = StreamController<AirdropReceiveEvent>(
+      onListen: () async {
+        try {
+          while (!canceled && !_stopped && _handle != nullptr) {
+            for (final ev in pollEvents()) {
+              if (canceled) break;
+              controller.add(ev);
+            }
+            if (canceled || _stopped) break;
+            await Future<void>.delayed(pollInterval);
+          }
+        } finally {
+          await controller.close();
+        }
+      },
+      onCancel: () {
+        canceled = true;
+      },
+    );
+    return controller.stream;
+  }
+
+  @override
+  bool accept(int requestId) {
+    if (_handle == nullptr) return false;
+    return airdropReceiverRespond(_handle, requestId, 1) == 0;
+  }
+
+  @override
+  bool decline(int requestId) {
+    if (_handle == nullptr) return false;
+    return airdropReceiverRespond(_handle, requestId, 0) == 0;
+  }
+
+  @override
   Future<void> stop() async {
+    _stopped = true;
     final handle = _handle;
     if (handle == nullptr) return;
     _handle = nullptr;
@@ -218,6 +500,7 @@ Future<AirdropReceiver> startReceiver({
   required String modelName,
   required String saveDir,
   required bool registerMdns,
+  required bool autoAccept,
 }) async {
   final (ptr, actualPort) = await Isolate.run(() {
     final cBind = bindAddress.toNativeUtf8();
@@ -233,6 +516,7 @@ Future<AirdropReceiver> startReceiver({
         cModel,
         cSave,
         registerMdns ? 1 : 0,
+        autoAccept ? 1 : 0,
       );
       if (handle == nullptr) {
         throw AirdropException(

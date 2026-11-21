@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0
+
+- **BLE wake advertising (`AirdropTransfer.startBleWakeAdvert`):**
+  - Linux: native `org.bluez.LEAdvertisingManager1` / `LEAdvertisement1` over system D-Bus (`dbus-tokio`), advertising connectable peripheral `0x004C` (`0x05` v3) at 100 ms intervals (`BLE-5`).
+  - Windows: native WinRT `BluetoothLEAdvertisementPublisher` broadcasting Apple `0x004C` wake beacons (`ADV_NONCONN_IND`).
+- **Rootless macOS Bonjour P2P/AWDL discovery (`AirdropTransfer.browseP2p`):**
+  - Zero-crate `libSystem` FFI bindings for `DNSServiceBrowse`/`Resolve`/`GetAddrInfo` with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL`, waking `awdl0` without root privileges on macOS, and browsing `awdl0` on Linux.
+- **Full interactive `ASK-3`, URL sharing (`ASK-4`), streaming progress & cancel:**
+  - `AirdropReceiver.start(..., autoAccept: false)`, `accept(id)`, `decline(id)`, `eventsStream()`, and rich `AirdropAskFile` metadata.
+  - `AirdropTransfer.sendUrls(...)`.
+  - `AirdropTransfer.startSendFiles(...)` returning cancellable `AirdropSendTask` with live `poll()` / `progressStream()` and `result`.
+  - Added `AirdropTransfer.interfaceLinkLocalIpv6` (`getifaddrs` on Unix) and Windows `if_nametoindex` in `interfaceScopeId`.
+- **Rust runtime & scanner upgrades:**
+  - Shared process-wide Tokio runtime, CSPRNG `getrandom` service IDs, and event-driven `btleplug` `central.events()` updates.
+- **Expanded pure-Dart Continuity TLV suite with correctly decoded Nearby Info status/data flags:**
+  - Added `NearbyInfoPayload` (`0x10`), `ProximityPairingPayload` (`0x07`), `NearbyActionPayload` (`0x0F`), `IBeaconPayload` (`0x02`), expanded `ContinuityType`, `BleDevice` getters (`continuityMessages`, `airdropPayload`, `nearbyInfo`), SHA-256 `computeContactHash`/`computeEmailHash`/`computePhoneHash`, `AirdropPayload` match helpers (`isAnonymous`, `matchesEmail`, `matchesPhone`), and pure-Dart `encodeBleAdvertV3` (also usable on Web).
+
 ## 0.1.0
 
 - Rebased the native crate (`native/`) onto MIT [`owly-airdrop`](https://crates.io/crates/owly-airdrop) + `btleplug`:

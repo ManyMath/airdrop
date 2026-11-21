@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'continuity.dart';
+
 class BleDevice {
   BleDevice({
     required this.id,
@@ -14,6 +16,17 @@ class BleDevice {
   final int rssi;
   final bool isAirdrop;
   final Uint8List manufacturerData;
+
+  /// All parsed Apple Continuity TLV records in [manufacturerData].
+  List<ContinuityMessage> get continuityMessages => parseTlv(manufacturerData);
+
+  /// Parsed AirDrop (`0x05`) record, or `null` if absent.
+  AirdropPayload? get airdropPayload =>
+      AirdropPayload.fromManufacturerData(manufacturerData);
+
+  /// Parsed Nearby Info (`0x10`) record, or `null` if absent.
+  NearbyInfoPayload? get nearbyInfo =>
+      NearbyInfoPayload.fromManufacturerData(manufacturerData);
 
   @override
   String toString() =>
