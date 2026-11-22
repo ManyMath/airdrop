@@ -106,7 +106,10 @@ impl Scanner {
 
         let events_stream = self.runtime.block_on(central.events()).ok();
 
-        if let Err(e) = self.runtime.block_on(central.start_scan(ScanFilter::default())) {
+        if let Err(e) = self
+            .runtime
+            .block_on(central.start_scan(ScanFilter::default()))
+        {
             self.scanning.store(false, Ordering::SeqCst);
             return Err(format!("scan start: {e}"));
         }

@@ -57,8 +57,35 @@ type DNSServiceGetAddrInfoReply = unsafe extern "C" fn(
     context: *mut c_void,
 );
 
+type DNSServiceRegisterReply = Option<
+    unsafe extern "C" fn(
+        sd_ref: DNSServiceRef,
+        flags: DNSServiceFlags,
+        error_code: DNSServiceErrorType,
+        name: *const c_char,
+        regtype: *const c_char,
+        domain: *const c_char,
+        context: *mut c_void,
+    ),
+>;
+
 #[link(name = "System")]
 extern "C" {
+    fn DNSServiceRegister(
+        sd_ref: *mut DNSServiceRef,
+        flags: DNSServiceFlags,
+        interface_index: u32,
+        name: *const c_char,
+        regtype: *const c_char,
+        domain: *const c_char,
+        host: *const c_char,
+        port: u16,
+        txt_len: u16,
+        txt_record: *const u8,
+        call_back: DNSServiceRegisterReply,
+        context: *mut c_void,
+    ) -> DNSServiceErrorType;
+
     fn DNSServiceBrowse(
         sd_ref: *mut DNSServiceRef,
         flags: DNSServiceFlags,
@@ -122,6 +149,62 @@ impl Drop for ServiceGuard {
             self.0 = std::ptr::null_mut();
         }
     }
+}
+
+pub(crate) struct BonjourRegistration(DNSServiceRef);
+
+unsafe impl Send for BonjourRegistration {}
+unsafe impl Sync for BonjourRegistration {}
+
+impl Drop for BonjourRegistration {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DNSServiceRefDeallocate(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn encode_txt_flags(flags: u32) -> Vec<u8> {
+    let kv = format!("flags={flags}");
+    let len = u8::try_from(kv.len()).unwrap_or(u8::MAX);
+    let mut out = Vec::with_capacity(1 + usize::from(len));
+    out.push(len);
+    out.extend_from_slice(&kv.as_bytes()[..usize::from(len)]);
+    out
+}
+
+/// Registers `_airdrop._tcp` with Bonjour P2P + AWDL flags (`kDNSServiceFlagsIncludeP2P | AWDL`).
+pub(crate) fn register_airdrop_p2p(
+    _scope_id: u32,
+    instance: &str,
+    port: u16,
+    flags: u32,
+) -> Result<BonjourRegistration, String> {
+    let c_name = CString::new(instance).map_err(|e| format!("invalid Bonjour instance: {e}"))?;
+    let c_regtype = CString::new("_airdrop._tcp").expect("static regtype");
+    let txt = encode_txt_flags(flags);
+    let mut reg_ref: DNSServiceRef = std::ptr::null_mut();
+    let err = unsafe {
+        DNSServiceRegister(
+            &mut reg_ref,
+            P2P_FLAGS,
+            K_DNS_SERVICE_INTERFACE_INDEX_P2P,
+            c_name.as_ptr(),
+            c_regtype.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            port.to_be(),
+            txt.len() as u16,
+            txt.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+        )
+    };
+    if err != 0 || reg_ref.is_null() {
+        return Err(format!("DNSServiceRegister failed with err={err}"));
+    }
+    Ok(BonjourRegistration(reg_ref))
 }
 
 struct ResolveCtx {

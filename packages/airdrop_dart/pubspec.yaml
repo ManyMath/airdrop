@@ -2,7 +2,7 @@ name: airdrop_dart
 description: >-
   Cross-platform BLE scanning, Apple Continuity parsing, BLE wake advertising,
   and AirDrop P2P/HTTP transfer for Dart and Flutter.
-version: 0.2.0
+version: 0.2.1
 repository: https://git.manymath.com/sneurlax/airdrop
 issue_tracker: https://git.manymath.com/sneurlax/airdrop/issues
 topics:
@@ -22,6 +22,7 @@ dependencies:
   ffi: ^2.1.0
   hooks: ^2.2.0
   native_toolchain_rust: ^1.0.7
+  web: ^1.1.0
 
 dev_dependencies:
   lints: ^6.0.0

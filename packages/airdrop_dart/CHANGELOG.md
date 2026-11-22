@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- **Linux Avahi D-Bus mDNS (`native/src/avahi_linux.rs`):** Registers and browses `_airdrop._tcp` via `org.freedesktop.Avahi` over system D-Bus on Linux, eliminating `:5353` socket contention when `avahi-daemon` is active (falls back to `owly-airdrop` mDNS if Avahi is absent).
+- **macOS Bonjour P2P/AWDL registration (`native/src/bonjour_macos.rs`):** Adds `DNSServiceRegister` on the DNS-SD P2P pseudo-interface with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL` for `AirdropReceiver.start(..., registerMdns: true)` on macOS.
+- **Prebuilt native library override (`hook/build.dart`):** Honors `hooks.user_defines.airdrop_dart.prebuilt_lib` and `.dart_tool/prebuilt/<os>_<arch>/` to bundle an existing `libairdrop_cli` shared library without invoking `rustup` or requiring `gcc`/`libdbus-1-dev` (tested on Asahi Linux Fedora Remix ARM64 16 KiB pages). Environment variables are not used because Dart strips them from its semi-hermetic hook environment.
+- **Web Bluetooth backend (`WebBleBackend`):** Salvaged from `feat/awdl` (`spikes/web_ble`), wired via `package:web` + `dart:js_interop` using passive `navigator.bluetooth.requestLEScan()` on Chrome behind `#enable-experimental-web-platform-features`, falling back automatically to `SilentBackend` otherwise.
+
 ## 0.2.0
 
 - **BLE wake advertising (`AirdropTransfer.startBleWakeAdvert`):**

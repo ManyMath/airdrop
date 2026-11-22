@@ -1,5 +1,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(target_os = "linux")]
+mod avahi_linux;
 mod ble_adv;
 #[cfg(target_os = "macos")]
 mod bonjour_macos;
@@ -237,10 +239,7 @@ pub extern "C" fn airdrop_is_scanning(scanner: *mut Scanner) -> c_int {
 /// When `data` is non-null, `data` must be valid for reads of `len` bytes for
 /// the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn airdrop_parse_continuity(
-    data: *const u8,
-    len: u32,
-) -> c_int {
+pub unsafe extern "C" fn airdrop_parse_continuity(data: *const u8, len: u32) -> c_int {
     if data.is_null() {
         return -1;
     }

@@ -29,7 +29,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .ok_or("no Bluetooth adapter found")?;
 
-    println!("adapter: {}", central.adapter_info().await.unwrap_or_default());
+    println!(
+        "adapter: {}",
+        central.adapter_info().await.unwrap_or_default()
+    );
     println!("scanning {SCAN_SECS}s...");
     central.start_scan(ScanFilter::default()).await?;
 
@@ -84,5 +87,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join("")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }

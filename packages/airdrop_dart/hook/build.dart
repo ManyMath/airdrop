@@ -1,21 +1,93 @@
+import 'dart:io';
+
 import 'package:code_assets/code_assets.dart';
 import 'package:hooks/hooks.dart';
 import 'package:native_toolchain_rust/native_toolchain_rust.dart';
 
 /// Builds the airdrop_cli Rust crate in `native/` for the target being built
 /// and bundles it as the code asset that `airdrop_ffi_bindings.dart` binds to.
+///
+/// Prebuilt override lookup order:
+/// 1. `user_defines` (`hooks.user_defines.airdrop_dart.prebuilt_lib` in pubspec.yaml)
+/// 2. `.dart_tool/prebuilt/<os>_<arch>/<lib>` under the package or workspace root
+/// 3. Fallback if Cargo/rustup fails and `.dart_tool/lib/<lib>` exists.
 void main(List<String> args) async {
   await build(args, (input, output) async {
     if (!input.config.buildCodeAssets) return;
     final code = input.config.code;
-    await RustBuilder(
-      assetName: 'src/backends/native/airdrop_ffi_bindings.dart',
-      extraCargoEnvironmentVariables: {
-        ..._androidRustflags,
-        ..._appleDeploymentTarget(code),
-      },
-    ).run(input: input, output: output);
+    final libName = code.targetOS.libraryFileName(
+      'airdrop_cli',
+      DynamicLoadingBundled(),
+    );
+
+    final userDefined = input.userDefines.path('prebuilt_lib');
+    if (userDefined != null) {
+      _emitPrebuilt(input, output, File.fromUri(userDefined));
+      return;
+    }
+
+    final targetTag = '${code.targetOS.name}_${code.targetArchitecture.name}';
+    final scopedPrebuilt = _findRelativeFile(input.packageRoot, [
+      '.dart_tool',
+      'prebuilt',
+      targetTag,
+      libName,
+    ]);
+    if (scopedPrebuilt != null) {
+      _emitPrebuilt(input, output, scopedPrebuilt);
+      return;
+    }
+
+    try {
+      await RustBuilder(
+        assetName: 'src/backends/native/airdrop_ffi_bindings.dart',
+        extraCargoEnvironmentVariables: {
+          ..._androidRustflags,
+          ..._appleDeploymentTarget(code),
+        },
+      ).run(input: input, output: output);
+    } catch (_) {
+      final cachedLib = _findRelativeFile(input.packageRoot, [
+        '.dart_tool',
+        'lib',
+        libName,
+      ]);
+      if (cachedLib != null) {
+        _emitPrebuilt(input, output, cachedLib);
+        return;
+      }
+      rethrow;
+    }
   });
+}
+
+void _emitPrebuilt(BuildInput input, BuildOutputBuilder output, File file) {
+  if (!file.existsSync()) {
+    throw StateError('Prebuilt airdrop_cli library not found: ${file.path}');
+  }
+  final uri = file.absolute.uri;
+  output.dependencies.add(uri);
+  output.assets.code.add(
+    CodeAsset(
+      package: input.packageName,
+      name: 'src/backends/native/airdrop_ffi_bindings.dart',
+      linkMode: DynamicLoadingBundled(),
+      file: uri,
+    ),
+  );
+}
+
+File? _findRelativeFile(Uri startUri, List<String> segments) {
+  var dir = Directory.fromUri(startUri);
+  for (var depth = 0; depth < 3; depth++) {
+    final sep = Platform.pathSeparator;
+    final candidate = File('${dir.path}$sep${segments.join(sep)}');
+    if (candidate.existsSync()) return candidate;
+    final parent = dir.parent;
+    if (parent.path == dir.path) break;
+    dir = parent;
+  }
+  return null;
 }
 
 // Android link flags, passed as per-target cargo env vars so they only apply

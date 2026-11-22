@@ -103,10 +103,12 @@ pub unsafe extern "C" fn airdrop_ble_advertiser_start(
     hashes_ptr: *const u8,
     hash_count: u32,
 ) -> *mut AirdropBleAdvertiserHandle {
-    let res = catch_unwind(AssertUnwindSafe(|| -> Result<AirdropBleAdvertiserHandle, String> {
-        let payload = build_v3_payload_from_ptrs(tag_ptr, hashes_ptr, hash_count);
-        AirdropBleAdvertiserHandle::start(payload)
-    }));
+    let res = catch_unwind(AssertUnwindSafe(
+        || -> Result<AirdropBleAdvertiserHandle, String> {
+            let payload = build_v3_payload_from_ptrs(tag_ptr, hashes_ptr, hash_count);
+            AirdropBleAdvertiserHandle::start(payload)
+        },
+    ));
 
     match res {
         Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
@@ -197,13 +199,10 @@ mod linux {
                 });
 
                 let root = Proxy::new("org.bluez", "/", Duration::from_secs(5), conn.clone());
-                let objects = root
-                    .get_managed_objects()
-                    .await
-                    .map_err(|e| {
-                        resource_task.abort();
-                        format!("BlueZ GetManagedObjects: {e}")
-                    })?;
+                let objects = root.get_managed_objects().await.map_err(|e| {
+                    resource_task.abort();
+                    format!("BlueZ GetManagedObjects: {e}")
+                })?;
                 let mut adapters: Vec<Path<'static>> = objects
                     .into_iter()
                     .filter(|(_, ifaces)| ifaces.contains_key(LE_MGR_IFACE))
@@ -233,8 +232,12 @@ mod linux {
                     }),
                 );
 
-                let adapter_proxy =
-                    Proxy::new("org.bluez", adapter.clone(), Duration::from_secs(5), conn.clone());
+                let adapter_proxy = Proxy::new(
+                    "org.bluez",
+                    adapter.clone(),
+                    Duration::from_secs(5),
+                    conn.clone(),
+                );
 
                 let mut powered_on = false;
                 let already_powered: bool = adapter_proxy

@@ -24,6 +24,14 @@ Rust crate tests directly:
 cargo test --manifest-path packages/airdrop_dart/native/Cargo.toml
 ```
 
+To exercise the prebuilt-library path while proving the hook never invokes
+`rustup`:
+
+```bash
+DART_BIN=/path/to/dart tool/test-prebuilt-no-rustup.sh \
+  /path/to/libairdrop_cli.so
+```
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE).

@@ -48,4 +48,12 @@ void main() {
     expect(Airdrop.backend.name, anyOf('ffi', 'silent'));
     expect(Airdrop.backend.isAvailable, isTrue);
   });
+
+  test('WebBleBackend stub reports unavailable on VM', () {
+    final webBle = WebBleBackend();
+    expect(webBle.name, 'web_ble');
+    expect(webBle.priority, 50);
+    expect(webBle.isAvailable, isFalse);
+    expect(webBle.isScanning, isFalse);
+  });
 }
