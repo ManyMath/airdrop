@@ -70,4 +70,7 @@ Future<AirdropReceiver> startReceiver({
   required String saveDir,
   required bool registerMdns,
   required bool autoAccept,
+  required int maxReceiveBytes,
+  required int maxReceiveEntries,
+  required int maxConnections,
 }) async => throw UnsupportedError('AirDrop transfer is unavailable on web.');

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.2
+
+- Default receivers to interactive consent and bound uploads to 1 GiB, 1,024
+  entries, and eight connections unless callers explicitly choose other limits.
+- Harden backend/send/receiver lifecycles, validate FFI integer ranges, terminate
+  disposed progress streams, and release receiver sockets promptly on stop.
+- Bound BLE and mDNS discovery state and reject malformed AirDrop BLE layouts.
+- Remove the stale unscoped native-library fallback; prebuilt assets must now be
+  explicitly configured or target-scoped.
+- Add Android JNI initialization entry points and host-integration guidance.
+- Upgrade the Rust cryptography and async dependency graph to clear published
+  `crypto-bigint` and Tokio security advisories, with a narrow `p256` API shim
+  for the current `owly-airdrop` release.
+- Add a bounded native host-to-host integration helper for real IPv6 transfer
+  testing between Linux, macOS, and Windows machines.
+- Add a bounded AWDL receiver command for physical-device interoperability
+  testing.
+
 ## 0.2.1
 
 - **Linux Avahi D-Bus mDNS (`native/src/avahi_linux.rs`):** Registers and browses `_airdrop._tcp` via `org.freedesktop.Avahi` over system D-Bus on Linux, eliminating `:5353` socket contention when `avahi-daemon` is active (falls back to `owly-airdrop` mDNS if Avahi is absent).

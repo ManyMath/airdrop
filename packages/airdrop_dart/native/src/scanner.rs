@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter};
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
@@ -13,6 +14,8 @@ use crate::continuity;
 use crate::transfer::shared_rt;
 
 const APPLE_COMPANY_ID: u16 = 0x004C;
+const DEVICE_TTL: Duration = Duration::from_secs(60);
+const MAX_DEVICES: usize = 1024;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -25,6 +28,23 @@ pub struct DeviceInfo {
     pub rssi: i16,
     pub is_airdrop: bool,
     pub manufacturer_data: Vec<u8>,
+    seen_at: Instant,
+}
+
+fn upsert_device(devices: &Mutex<HashMap<String, DeviceInfo>>, info: DeviceInfo) {
+    let mut map = lock_unpoisoned(devices);
+    let now = Instant::now();
+    map.retain(|_, device| now.saturating_duration_since(device.seen_at) <= DEVICE_TTL);
+    if map.len() >= MAX_DEVICES && !map.contains_key(&info.id) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, device)| device.seen_at)
+            .map(|(id, _)| id.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(info.id.clone(), info);
 }
 
 async fn device_info_from_peripheral(peripheral: &Peripheral) -> Option<DeviceInfo> {
@@ -43,6 +63,7 @@ async fn device_info_from_peripheral(peripheral: &Peripheral) -> Option<DeviceIn
         rssi,
         is_airdrop,
         manufacturer_data: apple_data,
+        seen_at: Instant::now(),
     })
 }
 
@@ -53,7 +74,7 @@ async fn refresh_peripheral_by_id(
 ) {
     if let Ok(peripheral) = central.peripheral(id).await {
         if let Some(info) = device_info_from_peripheral(&peripheral).await {
-            lock_unpoisoned(devices).insert(info.id.clone(), info);
+            upsert_device(devices, info);
         }
     }
 }
@@ -148,6 +169,7 @@ impl Scanner {
                                         if let Some(existing) = map.get_mut(&id_str) {
                                             existing.manufacturer_data = apple.clone();
                                             existing.is_airdrop = is_airdrop;
+                                            existing.seen_at = Instant::now();
                                             true
                                         } else {
                                             false
@@ -159,12 +181,16 @@ impl Scanner {
                                         if let Some(existing) = map.get_mut(&id_str) {
                                             existing.manufacturer_data = apple.clone();
                                             existing.is_airdrop = is_airdrop;
+                                            existing.seen_at = Instant::now();
                                         }
                                     }
                                 }
                             }
                             CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => {
                                 refresh_peripheral_by_id(&central, &id, &devices).await;
+                            }
+                            CentralEvent::DeviceDisconnected(id) => {
+                                lock_unpoisoned(&devices).remove(&id.to_string());
                             }
                             _ => {}
                         }
@@ -173,9 +199,13 @@ impl Scanner {
                         if let Ok(peripherals) = central.peripherals().await {
                             for peripheral in peripherals {
                                 if let Some(info) = device_info_from_peripheral(&peripheral).await {
-                                    lock_unpoisoned(&devices).insert(info.id.clone(), info);
+                                    upsert_device(&devices, info);
                                 }
                             }
+                            let now = Instant::now();
+                            lock_unpoisoned(&devices).retain(|_, device| {
+                                now.saturating_duration_since(device.seen_at) <= DEVICE_TTL
+                            });
                         }
                     }
                 }
@@ -209,5 +239,48 @@ impl Scanner {
 
     pub fn get_devices(&self) -> Vec<DeviceInfo> {
         lock_unpoisoned(&self.devices).values().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: usize, seen_at: Instant) -> DeviceInfo {
+        DeviceInfo {
+            id: id.to_string(),
+            name: None,
+            rssi: 0,
+            is_airdrop: false,
+            manufacturer_data: Vec::new(),
+            seen_at,
+        }
+    }
+
+    #[test]
+    fn device_cache_is_bounded_and_evicts_oldest() {
+        let devices = Mutex::new(HashMap::new());
+        let now = Instant::now();
+        for id in 0..=MAX_DEVICES {
+            upsert_device(&devices, device(id, now + Duration::from_millis(id as u64)));
+        }
+        let map = lock_unpoisoned(&devices);
+        assert_eq!(map.len(), MAX_DEVICES);
+        assert!(!map.contains_key("0"));
+        assert!(map.contains_key(&MAX_DEVICES.to_string()));
+    }
+
+    #[test]
+    fn device_cache_prunes_expired_entries() {
+        let devices = Mutex::new(HashMap::new());
+        let now = Instant::now();
+        upsert_device(
+            &devices,
+            device(1, now - DEVICE_TTL - Duration::from_secs(1)),
+        );
+        upsert_device(&devices, device(2, now));
+        let map = lock_unpoisoned(&devices);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("2"));
     }
 }

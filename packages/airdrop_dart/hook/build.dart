@@ -10,7 +10,7 @@ import 'package:native_toolchain_rust/native_toolchain_rust.dart';
 /// Prebuilt override lookup order:
 /// 1. `user_defines` (`hooks.user_defines.airdrop_dart.prebuilt_lib` in pubspec.yaml)
 /// 2. `.dart_tool/prebuilt/<os>_<arch>/<lib>` under the package or workspace root
-/// 3. Fallback if Cargo/rustup fails and `.dart_tool/lib/<lib>` exists.
+/// Source build through `native_toolchain_rust`.
 void main(List<String> args) async {
   await build(args, (input, output) async {
     if (!input.config.buildCodeAssets) return;
@@ -38,26 +38,13 @@ void main(List<String> args) async {
       return;
     }
 
-    try {
-      await RustBuilder(
-        assetName: 'src/backends/native/airdrop_ffi_bindings.dart',
-        extraCargoEnvironmentVariables: {
-          ..._androidRustflags,
-          ..._appleDeploymentTarget(code),
-        },
-      ).run(input: input, output: output);
-    } catch (_) {
-      final cachedLib = _findRelativeFile(input.packageRoot, [
-        '.dart_tool',
-        'lib',
-        libName,
-      ]);
-      if (cachedLib != null) {
-        _emitPrebuilt(input, output, cachedLib);
-        return;
-      }
-      rethrow;
-    }
+    await RustBuilder(
+      assetName: 'src/backends/native/airdrop_ffi_bindings.dart',
+      extraCargoEnvironmentVariables: {
+        ..._androidRustflags,
+        ..._appleDeploymentTarget(code),
+      },
+    ).run(input: input, output: output);
   });
 }
 

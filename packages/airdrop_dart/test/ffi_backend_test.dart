@@ -24,7 +24,8 @@ void main() {
 
   test('airdrop_parse_continuity sees an AirDrop TLV over FFI', () {
     // Nearby Info (0x10, 1 byte) followed by AirDrop (0x05, 18 bytes).
-    final bytes = <int>[0x10, 0x01, 0x03, 0x05, 0x12, ...List.filled(18, 0)];
+    final payload = List<int>.filled(18, 0)..[8] = 1;
+    final bytes = <int>[0x10, 0x01, 0x03, 0x05, 0x12, ...payload];
     final buf = malloc<Uint8>(bytes.length);
     try {
       buf.asTypedList(bytes.length).setAll(0, bytes);

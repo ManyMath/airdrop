@@ -103,9 +103,11 @@ ContinuityMessage? _firstMessageOfType(Uint8List data, int msgType) {
   return null;
 }
 
-/// Returns `true` if [data] contains an AirDrop TLV record (type 0x05).
-bool containsAirdrop(Uint8List data) =>
-    _firstMessageOfType(data, airdropType) != null;
+/// Returns `true` if [data] contains a structurally valid AirDrop v1/v3 record.
+bool containsAirdrop(Uint8List data) {
+  final message = _firstMessageOfType(data, airdropType);
+  return message != null && AirdropPayload.fromMessage(message) != null;
+}
 
 /// Normalizes an email address before computing its AirDrop contact hash
 /// (trimmed and ASCII-lowercased).
@@ -193,9 +195,18 @@ class AirdropPayload {
     if (msg.msgType != airdropType) return null;
     if (msg.payload.length < airdropPayloadLength) return null;
     final version = msg.payload[8];
-    final tag = version >= 3 && msg.payload[0] == 0x40
-        ? Uint8List.sublistView(msg.payload, 1, 4)
-        : null;
+    final reservedTailIsZero = msg.payload[17] == 0;
+    final validV1 =
+        version == 1 &&
+        msg.payload.sublist(0, 8).every((byte) => byte == 0) &&
+        reservedTailIsZero;
+    final validV3 =
+        version == 3 &&
+        msg.payload[0] == 0x40 &&
+        msg.payload.sublist(4, 8).every((byte) => byte == 0) &&
+        reservedTailIsZero;
+    if (!validV1 && !validV3) return null;
+    final tag = version == 3 ? Uint8List.sublistView(msg.payload, 1, 4) : null;
     return AirdropPayload(
       raw: msg.payload,
       version: version,
@@ -284,8 +295,7 @@ class AirdropPayload {
   @override
   String toString() {
     final tagInfo = tagHex == null ? '' : 'tag: $tagHex, ';
-    return 'AirdropPayload(v$version, ${tagInfo}hashes: '
-        '[$appleIdHashHex, $phoneHashHex, $emailHashHex, $email2HashHex])';
+    return 'AirdropPayload(v$version, ${tagInfo}hashes: <redacted>)';
   }
 }
 

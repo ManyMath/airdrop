@@ -142,17 +142,39 @@ abstract class AirdropReceiver {
     String modelName = 'DartDrop',
     required String saveDir,
     bool registerMdns = false,
-    bool autoAccept = true,
-  }) => impl.startReceiver(
-    bindAddress: bindAddress,
-    scopeId: scopeId,
-    port: port,
-    computerName: computerName,
-    modelName: modelName,
-    saveDir: saveDir,
-    registerMdns: registerMdns,
-    autoAccept: autoAccept,
-  );
+
+    /// Unsafe for reachable interfaces unless the caller intentionally runs an
+    /// unattended inbox. The consent-safe default requires [accept] or [decline].
+    bool autoAccept = false,
+
+    /// Maximum compressed and extracted bytes accepted for one upload.
+    int maxReceiveBytes = 1 << 30,
+
+    /// Maximum archive entries accepted for one upload.
+    int maxReceiveEntries = 1024,
+
+    /// Maximum concurrent receiver connections.
+    int maxConnections = 8,
+  }) {
+    _checkUnsigned32(scopeId, 'scopeId');
+    _checkPort(port, allowZero: true);
+    _checkPositiveSafeInt(maxReceiveBytes, 'maxReceiveBytes');
+    _checkPositiveUnsigned32(maxReceiveEntries, 'maxReceiveEntries');
+    _checkPositiveUnsigned32(maxConnections, 'maxConnections');
+    return impl.startReceiver(
+      bindAddress: bindAddress,
+      scopeId: scopeId,
+      port: port,
+      computerName: computerName,
+      modelName: modelName,
+      saveDir: saveDir,
+      registerMdns: registerMdns,
+      autoAccept: autoAccept,
+      maxReceiveBytes: maxReceiveBytes,
+      maxReceiveEntries: maxReceiveEntries,
+      maxConnections: maxConnections,
+    );
+  }
 }
 
 /// High-level AirDrop discovery, BLE wake, and transfer API backed by `owly-airdrop`.
@@ -161,18 +183,37 @@ class AirdropTransfer {
 
   static bool get isSupported => impl.isTransferSupported;
 
-  static int interfaceScopeId(String interfaceName) =>
-      impl.interfaceScopeId(interfaceName);
+  static int interfaceScopeId(String interfaceName) {
+    if (interfaceName.isEmpty) {
+      throw ArgumentError.value(
+        interfaceName,
+        'interfaceName',
+        'must not be empty',
+      );
+    }
+    return impl.interfaceScopeId(interfaceName);
+  }
 
   /// Returns the first IPv6 link-local address (`fe80::...`) on [interfaceName],
   /// or `null` when unavailable.
-  static String? interfaceLinkLocalIpv6(String interfaceName) =>
-      impl.interfaceLinkLocalIpv6(interfaceName);
+  static String? interfaceLinkLocalIpv6(String interfaceName) {
+    if (interfaceName.isEmpty) {
+      throw ArgumentError.value(
+        interfaceName,
+        'interfaceName',
+        'must not be empty',
+      );
+    }
+    return impl.interfaceLinkLocalIpv6(interfaceName);
+  }
 
   static Future<List<AirdropPeer>> browseMdns({
     required int scopeId,
     Duration timeout = const Duration(seconds: 3),
-  }) => impl.browseMdns(scopeId: scopeId, timeout: timeout);
+  }) {
+    _checkUnsigned32(scopeId, 'scopeId');
+    return impl.browseMdns(scopeId: scopeId, timeout: timeout);
+  }
 
   /// Browses `_airdrop._tcp` over native peer-to-peer Wi-Fi / AWDL
   /// (macOS Bonjour P2P/AWDL rootless, Linux `awdl0`).
@@ -184,7 +225,11 @@ class AirdropTransfer {
     required String address,
     int scopeId = 0,
     int port = 8770,
-  }) => impl.discoverPeer(address: address, scopeId: scopeId, port: port);
+  }) {
+    _checkUnsigned32(scopeId, 'scopeId');
+    _checkPort(port);
+    return impl.discoverPeer(address: address, scopeId: scopeId, port: port);
+  }
 
   static Future<AirdropSendResult> sendFiles({
     required String address,
@@ -193,14 +238,20 @@ class AirdropTransfer {
     int receiverFlags = 0x089,
     String senderName = 'DartDrop',
     required List<String> paths,
-  }) => impl.sendFiles(
-    address: address,
-    scopeId: scopeId,
-    port: port,
-    receiverFlags: receiverFlags,
-    senderName: senderName,
-    paths: paths,
-  );
+  }) {
+    _checkTarget(scopeId, port, receiverFlags);
+    if (paths.isEmpty) {
+      throw ArgumentError.value(paths, 'paths', 'must not be empty');
+    }
+    return impl.sendFiles(
+      address: address,
+      scopeId: scopeId,
+      port: port,
+      receiverFlags: receiverFlags,
+      senderName: senderName,
+      paths: paths,
+    );
+  }
 
   /// Sends URLs to an AirDrop receiver (`POST /Ask`).
   static Future<AirdropSendResult> sendUrls({
@@ -209,13 +260,20 @@ class AirdropTransfer {
     int port = 8770,
     String senderName = 'DartDrop',
     required List<String> urls,
-  }) => impl.sendUrls(
-    address: address,
-    scopeId: scopeId,
-    port: port,
-    senderName: senderName,
-    urls: urls,
-  );
+  }) {
+    _checkUnsigned32(scopeId, 'scopeId');
+    _checkPort(port);
+    if (urls.isEmpty) {
+      throw ArgumentError.value(urls, 'urls', 'must not be empty');
+    }
+    return impl.sendUrls(
+      address: address,
+      scopeId: scopeId,
+      port: port,
+      senderName: senderName,
+      urls: urls,
+    );
+  }
 
   /// Starts a background file transfer offering live progress polling and cancellation.
   static Future<AirdropSendTask> startSendFiles({
@@ -225,14 +283,20 @@ class AirdropTransfer {
     int receiverFlags = 0x089,
     String senderName = 'DartDrop',
     required List<String> paths,
-  }) => impl.startSendFiles(
-    address: address,
-    scopeId: scopeId,
-    port: port,
-    receiverFlags: receiverFlags,
-    senderName: senderName,
-    paths: paths,
-  );
+  }) {
+    _checkTarget(scopeId, port, receiverFlags);
+    if (paths.isEmpty) {
+      throw ArgumentError.value(paths, 'paths', 'must not be empty');
+    }
+    return impl.startSendFiles(
+      address: address,
+      scopeId: scopeId,
+      port: port,
+      receiverFlags: receiverFlags,
+      senderName: senderName,
+      paths: paths,
+    );
+  }
 
   /// Starts advertising an Apple AirDrop v3 BLE Continuity wake beacon (`0x004C`, `0x05`).
   ///
@@ -249,4 +313,38 @@ class AirdropTransfer {
     required Uint8List tag,
     List<Uint8List> hashes = const [],
   }) => impl.buildBleAdvertV3(tag: tag, hashes: hashes);
+}
+
+void _checkTarget(int scopeId, int port, int receiverFlags) {
+  _checkUnsigned32(scopeId, 'scopeId');
+  _checkPort(port);
+  _checkUnsigned32(receiverFlags, 'receiverFlags');
+}
+
+void _checkPort(int port, {bool allowZero = false}) {
+  final minimum = allowZero ? 0 : 1;
+  if (port < minimum || port > 0xffff) {
+    throw RangeError.range(port, minimum, 0xffff, 'port');
+  }
+}
+
+void _checkUnsigned32(int value, String name) {
+  if (value < 0 || value > 0xffffffff) {
+    throw RangeError.range(value, 0, 0xffffffff, name);
+  }
+}
+
+void _checkPositiveUnsigned32(int value, String name) {
+  if (value < 1 || value > 0xffffffff) {
+    throw RangeError.range(value, 1, 0xffffffff, name);
+  }
+}
+
+void _checkPositiveSafeInt(int value, String name) {
+  // This public API is shared with Dart Web, whose exact integer range is
+  // narrower than the native uint64 FFI field.
+  const maxSafeInteger = 0x1fffffffffffff;
+  if (value < 1 || value > maxSafeInteger) {
+    throw RangeError.range(value, 1, maxSafeInteger, name);
+  }
 }

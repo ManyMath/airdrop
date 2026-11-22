@@ -45,6 +45,33 @@ void main() {
     expect(containsAirdrop(truncatedPayload), isFalse);
   });
 
+  test('malformed AirDrop layouts are not classified as AirDrop', () {
+    final unknownVersion = Uint8List.fromList([
+      0x05,
+      0x12,
+      ...List<int>.filled(18, 0),
+    ]);
+    expect(containsAirdrop(unknownVersion), isFalse);
+    expect(AirdropPayload.fromManufacturerData(unknownVersion), isNull);
+
+    final badV3 = Uint8List.fromList([
+      0x05,
+      0x12,
+      0x40,
+      1,
+      2,
+      3,
+      0,
+      0,
+      0,
+      0,
+      3,
+      ...List<int>.filled(8, 0),
+      1,
+    ]);
+    expect(containsAirdrop(badV3), isFalse);
+  });
+
   test('AirdropPayload decodes v1 payload hashes', () {
     final tlv = Uint8List.fromList([
       0x05, 0x12,

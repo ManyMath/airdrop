@@ -1,6 +1,6 @@
 [package]
 name = "airdrop_cli"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Native BLE scanning, BLE wake advertising, Bonjour P2P/AWDL discovery, and AirDrop transfer over owly-airdrop."
 license = "MIT"
@@ -30,6 +30,9 @@ libc = "0.2"
 dbus = { version = "0.9", features = ["futures"] }
 dbus-tokio = "0.7"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.19"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Devices_Bluetooth_Advertisement", "Foundation", "Foundation_Collections", "Storage_Streams"] }
 windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper"] }
@@ -44,3 +47,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 # the dylib ("mis-aligned LINKEDIT string pool", rust-lang/rust#157750).
 # build.rs asks the linker to drop what strip would have dropped instead.
 strip = "none"
+
+# owly-airdrop 0.1 currently requests p256 ^0.13, whose crypto-bigint 0.5
+# dependency is affected by RUSTSEC-2026-0387. Its used API is compatible with
+# p256 0.14, so this narrow re-export shim upgrades the implementation without
+# vendoring the complete protocol crate.
+[patch.crates-io]
+p256 = { path = "p256-compat" }

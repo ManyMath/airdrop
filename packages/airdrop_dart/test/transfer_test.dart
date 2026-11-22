@@ -1,6 +1,7 @@
 @TestOn('vm')
 library;
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -62,6 +63,7 @@ void main() {
       modelName: 'DartHost',
       saveDir: recvDir.path,
       registerMdns: false,
+      autoAccept: true,
     );
     try {
       expect(receiver.port, greaterThan(0));
@@ -131,6 +133,7 @@ void main() {
       );
       final seenRequests = <AirdropReceiveEvent>[];
       final seenUrls = <AirdropReceiveEvent>[];
+      final urlReceived = Completer<void>();
       var acceptNext = true;
 
       final listener = sub.listen((ev) {
@@ -144,6 +147,7 @@ void main() {
           }
         } else if (ev.kind == 'urls') {
           seenUrls.add(ev);
+          if (!urlReceived.isCompleted) urlReceived.complete();
         }
       });
 
@@ -198,7 +202,7 @@ void main() {
           urls: ['https://git.manymath.com/sneurlax/airdrop'],
         );
         expect(urlResult.status, AirdropSendStatus.delivered);
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await urlReceived.future.timeout(const Duration(seconds: 5));
         expect(
           seenUrls.any(
             (e) => e.urls.contains('https://git.manymath.com/sneurlax/airdrop'),
@@ -213,4 +217,80 @@ void main() {
       }
     },
   );
+
+  test('public FFI inputs reject narrowing and empty payloads', () {
+    expect(
+      () => AirdropTransfer.discoverPeer(address: '::1', port: 65536),
+      throwsRangeError,
+    );
+    expect(() => AirdropTransfer.browseMdns(scopeId: -1), throwsRangeError);
+    expect(
+      () => AirdropTransfer.sendFiles(address: '::1', paths: const []),
+      throwsArgumentError,
+    );
+    expect(
+      () => AirdropReceiver.start(
+        bindAddress: '::1',
+        saveDir: Directory.systemTemp.path,
+        maxReceiveBytes: 0,
+      ),
+      throwsRangeError,
+    );
+  });
+
+  test(
+    'disposing an active send terminates result and progress polling',
+    () async {
+      final sendDir = await Directory.systemTemp.createTemp('airdrop_dispose_');
+      final sample = File('${sendDir.path}/sample.bin');
+      await sample.writeAsBytes(List<int>.filled(1024, 0x5a));
+      final task = await AirdropTransfer.startSendFiles(
+        address: '::1',
+        port: 9,
+        paths: [sample.path],
+      );
+      try {
+        final pending = task.result;
+        await Future<void>.delayed(Duration.zero);
+        task.dispose();
+        final result = await pending.timeout(const Duration(seconds: 2));
+        expect(
+          result.status,
+          anyOf(AirdropSendStatus.cancelled, AirdropSendStatus.failed),
+        );
+        expect(
+          () => task.progressStream(pollInterval: Duration.zero),
+          throwsArgumentError,
+        );
+      } finally {
+        task.dispose();
+        await sendDir.delete(recursive: true);
+      }
+    },
+  );
+
+  test('stopping a receiver releases its bound port', () async {
+    final firstDir = await Directory.systemTemp.createTemp('airdrop_stop_1_');
+    final secondDir = await Directory.systemTemp.createTemp('airdrop_stop_2_');
+    final first = await AirdropReceiver.start(
+      bindAddress: '::1',
+      port: 0,
+      saveDir: firstDir.path,
+    );
+    final port = first.port;
+    await first.stop();
+
+    final second = await AirdropReceiver.start(
+      bindAddress: '::1',
+      port: port,
+      saveDir: secondDir.path,
+    );
+    try {
+      expect(second.port, port);
+    } finally {
+      await second.stop();
+      await firstDir.delete(recursive: true);
+      await secondDir.delete(recursive: true);
+    }
+  });
 }

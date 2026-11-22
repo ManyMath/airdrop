@@ -20,6 +20,7 @@ const AVAHI_IF_UNSPEC: i32 = -1;
 const AVAHI_PROTO_UNSPEC: i32 = -1;
 const AVAHI_PROTO_INET6: i32 = 1;
 const SERVICE_TYPE: &str = "_airdrop._tcp";
+const MAX_BROWSE_SERVICES: usize = 128;
 
 type ResolveServiceReply = (
     i32,
@@ -216,16 +217,18 @@ pub(crate) fn browse_avahi(scope_id: u32, timeout_ms: u32) -> Result<Vec<AvahiPe
                 msg.read_all::<(i32, i32, String, String, String, u32)>()
             {
                 if let Ok(mut guard) = events_ref.lock() {
-                    guard.push((
-                        path,
-                        PendingItem {
-                            iface,
-                            proto,
-                            name,
-                            stype,
-                            domain,
-                        },
-                    ));
+                    if guard.len() < MAX_BROWSE_SERVICES {
+                        guard.push((
+                            path,
+                            PendingItem {
+                                iface,
+                                proto,
+                                name,
+                                stype,
+                                domain,
+                            },
+                        ));
+                    }
                 }
             }
             true
@@ -275,8 +278,14 @@ pub(crate) fn browse_avahi(scope_id: u32, timeout_ms: u32) -> Result<Vec<AvahiPe
     };
 
     let mut peers: BTreeMap<(String, u32), AvahiPeer> = BTreeMap::new();
-    for item in pending {
-        let resolve: Result<ResolveServiceReply, dbus::Error> = server.method_call(
+    let resolve_deadline = Instant::now() + Duration::from_secs(2);
+    for item in pending.into_iter().take(MAX_BROWSE_SERVICES) {
+        let remaining = resolve_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let resolver = conn.with_proxy(AVAHI_DEST, "/", remaining.min(Duration::from_millis(250)));
+        let resolve: Result<ResolveServiceReply, dbus::Error> = resolver.method_call(
             "org.freedesktop.Avahi.Server",
             "ResolveService",
             (

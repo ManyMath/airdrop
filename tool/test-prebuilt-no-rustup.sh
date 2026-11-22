@@ -23,7 +23,15 @@ fi
 dart_bin=$(realpath "$dart_bin")
 prebuilt=$(realpath "$prebuilt")
 sentinel_dir=$(mktemp -d)
-prebuilt_dir="$repo_root/.dart_tool/prebuilt/linux_arm64"
+case "$(uname -m)" in
+  x86_64|amd64) target_arch=x64 ;;
+  aarch64|arm64) target_arch=arm64 ;;
+  *)
+    echo "Unsupported Linux architecture: $(uname -m)" >&2
+    exit 2
+    ;;
+esac
+prebuilt_dir="$repo_root/.dart_tool/prebuilt/linux_$target_arch"
 staged_lib="$prebuilt_dir/libairdrop_cli.so"
 staged_by_script=false
 
@@ -54,6 +62,10 @@ printf '%s\n' '#!/bin/sh' \
   'echo "ERROR: build hook invoked rustup in prebuilt mode" >&2' \
   'exit 97' >"$sentinel_dir/rustup"
 chmod +x "$sentinel_dir/rustup"
+printf '%s\n' '#!/bin/sh' \
+  'echo "ERROR: build hook invoked cargo in prebuilt mode" >&2' \
+  'exit 98' >"$sentinel_dir/cargo"
+chmod +x "$sentinel_dir/cargo"
 ln -s "$dart_bin" "$sentinel_dir/dart"
 
 cd "$package_root"

@@ -1,5 +1,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(target_os = "android")]
+mod android_jni;
 #[cfg(target_os = "linux")]
 mod avahi_linux;
 mod ble_adv;
@@ -295,7 +297,9 @@ mod tests {
     #[test]
     fn parse_continuity_ffi() {
         let mut data = vec![0x05, 0x12];
-        data.extend_from_slice(&[0u8; 18]);
+        let mut payload = [0u8; 18];
+        payload[8] = 1;
+        data.extend_from_slice(&payload);
         assert_eq!(
             unsafe { airdrop_parse_continuity(data.as_ptr(), data.len() as u32) },
             1

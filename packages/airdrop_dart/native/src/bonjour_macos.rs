@@ -16,6 +16,7 @@ const K_DNS_SERVICE_FLAGS_INCLUDE_AWDL: u32 = 0x10_0000;
 const P2P_FLAGS: u32 = K_DNS_SERVICE_FLAGS_INCLUDE_P2P | K_DNS_SERVICE_FLAGS_INCLUDE_AWDL;
 const K_DNS_SERVICE_INTERFACE_INDEX_P2P: u32 = 0xFFFF_FFFD;
 const K_DNS_SERVICE_PROTOCOL_IPV6: u32 = 0x02;
+const MAX_BROWSE_SERVICES: usize = 128;
 
 type DNSServiceRef = *mut c_void;
 type DNSServiceFlags = u32;
@@ -315,6 +316,9 @@ unsafe extern "C" fn on_browse(
     if guard.resolve_keys_started.contains_key(&key) {
         return;
     }
+    if guard.resolve_keys_started.len() >= MAX_BROWSE_SERVICES {
+        return;
+    }
     guard.resolve_keys_started.insert(key, ());
     guard.new_resolves.push(PendingResolve {
         instance,
@@ -352,6 +356,9 @@ unsafe extern "C" fn on_resolve(
         ctx.interface_index
     };
     let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.new_addrs.len() >= MAX_BROWSE_SERVICES {
+        return;
+    }
     guard.new_addrs.push(PendingAddr {
         instance: ctx.instance.clone(),
         host,
@@ -398,6 +405,9 @@ unsafe extern "C" fn on_addrinfo(
     };
 
     let mut guard = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.peers.len() >= MAX_BROWSE_SERVICES && !guard.peers.contains_key(&ctx.key) {
+        return;
+    }
     guard.peers.insert(
         ctx.key.clone(),
         P2pPeer {

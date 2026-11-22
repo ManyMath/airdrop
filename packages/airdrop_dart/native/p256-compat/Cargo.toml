@@ -1,0 +1,20 @@
+[package]
+name = "p256"
+version = "0.13.99"
+edition = "2021"
+publish = false
+
+[features]
+default = ["arithmetic", "ecdsa", "pem", "precomputed-tables", "std"]
+arithmetic = ["p256_v14/arithmetic"]
+ecdh = ["p256_v14/ecdh"]
+ecdsa = ["p256_v14/ecdsa"]
+pem = ["p256_v14/pem"]
+pkcs8 = ["p256_v14/pkcs8"]
+precomputed-tables = ["p256_v14/precomputed-tables"]
+serde = ["p256_v14/serde"]
+std = ["p256_v14/std"]
+test-vectors = ["p256_v14/test-vectors"]
+
+[dependencies]
+p256_v14 = { package = "p256", version = "0.14.0", default-features = false }

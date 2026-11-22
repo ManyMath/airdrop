@@ -215,6 +215,13 @@ class _FfiAirdropSendTask implements AirdropSendTask {
   Stream<AirdropSendProgress> progressStream({
     Duration pollInterval = const Duration(milliseconds: 50),
   }) {
+    if (pollInterval <= Duration.zero) {
+      throw ArgumentError.value(
+        pollInterval,
+        'pollInterval',
+        'must be greater than zero',
+      );
+    }
     late final StreamController<AirdropSendProgress> controller;
     var canceled = false;
     controller = StreamController<AirdropSendProgress>(
@@ -227,6 +234,8 @@ class _FfiAirdropSendTask implements AirdropSendTask {
             if (snap.done) break;
             await Future<void>.delayed(pollInterval);
           }
+        } catch (error, stackTrace) {
+          if (!controller.isClosed) controller.addError(error, stackTrace);
         } finally {
           await controller.close();
         }
@@ -264,7 +273,20 @@ class _FfiAirdropSendTask implements AirdropSendTask {
     final handle = _handle;
     if (handle == nullptr) return;
     _handle = nullptr;
+    airdropSendCancel(handle);
     airdropSendFree(handle);
+    if (!_last.done) {
+      _last = const AirdropSendProgress(
+        accepted: false,
+        sentBytes: 0,
+        totalBytes: 0,
+        done: true,
+        result: AirdropSendResult(
+          status: AirdropSendStatus.cancelled,
+          reason: 'send handle disposed',
+        ),
+      );
+    }
   }
 }
 
@@ -446,6 +468,13 @@ class _FfiAirdropReceiver implements AirdropReceiver {
   Stream<AirdropReceiveEvent> eventsStream({
     Duration pollInterval = const Duration(milliseconds: 50),
   }) {
+    if (pollInterval <= Duration.zero) {
+      throw ArgumentError.value(
+        pollInterval,
+        'pollInterval',
+        'must be greater than zero',
+      );
+    }
     late final StreamController<AirdropReceiveEvent> controller;
     var canceled = false;
     controller = StreamController<AirdropReceiveEvent>(
@@ -459,6 +488,8 @@ class _FfiAirdropReceiver implements AirdropReceiver {
             if (canceled || _stopped) break;
             await Future<void>.delayed(pollInterval);
           }
+        } catch (error, stackTrace) {
+          if (!controller.isClosed) controller.addError(error, stackTrace);
         } finally {
           await controller.close();
         }
@@ -472,13 +503,13 @@ class _FfiAirdropReceiver implements AirdropReceiver {
 
   @override
   bool accept(int requestId) {
-    if (_handle == nullptr) return false;
+    if (_handle == nullptr || requestId < 0) return false;
     return airdropReceiverRespond(_handle, requestId, 1) == 0;
   }
 
   @override
   bool decline(int requestId) {
-    if (_handle == nullptr) return false;
+    if (_handle == nullptr || requestId < 0) return false;
     return airdropReceiverRespond(_handle, requestId, 0) == 0;
   }
 
@@ -501,6 +532,9 @@ Future<AirdropReceiver> startReceiver({
   required String saveDir,
   required bool registerMdns,
   required bool autoAccept,
+  required int maxReceiveBytes,
+  required int maxReceiveEntries,
+  required int maxConnections,
 }) async {
   final (ptr, actualPort) = await Isolate.run(() {
     final cBind = bindAddress.toNativeUtf8();
@@ -517,6 +551,9 @@ Future<AirdropReceiver> startReceiver({
         cSave,
         registerMdns ? 1 : 0,
         autoAccept ? 1 : 0,
+        maxReceiveBytes,
+        maxReceiveEntries,
+        maxConnections,
       );
       if (handle == nullptr) {
         throw AirdropException(

@@ -35,7 +35,20 @@ pub fn parse_tlv(data: &[u8]) -> Vec<ContinuityMessage> {
 
 /// Returns `true` if the manufacturer data contains an AirDrop TLV (type 0x05).
 pub fn contains_airdrop(data: &[u8]) -> bool {
-    parse_tlv(data).iter().any(|m| m.msg_type == AIRDROP_TYPE)
+    parse_tlv(data)
+        .iter()
+        .any(|m| m.msg_type == AIRDROP_TYPE && valid_airdrop_payload(&m.payload))
+}
+
+fn valid_airdrop_payload(payload: &[u8]) -> bool {
+    if payload.len() < 18 || payload[17] != 0 {
+        return false;
+    }
+    match payload[8] {
+        1 => payload[..8].iter().all(|&byte| byte == 0),
+        3 => payload[0] == 0x40 && payload[4..8].iter().all(|&byte| byte == 0),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -46,7 +59,9 @@ mod tests {
     fn parse_airdrop_tlv() {
         // type=0x05 len=0x12 followed by 18 bytes of AirDrop payload
         let mut data = vec![0x05, 0x12];
-        data.extend_from_slice(&[0u8; 18]);
+        let mut payload = [0u8; 18];
+        payload[8] = 1;
+        data.extend_from_slice(&payload);
         let msgs = parse_tlv(&data);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].msg_type, AIRDROP_TYPE);
@@ -74,12 +89,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_or_unknown_airdrop_layouts() {
+        let mut data = vec![0x05, 0x12];
+        data.extend_from_slice(&[0u8; 18]);
+        assert!(!contains_airdrop(&data));
+
+        data[2] = 0x40;
+        data[10] = 3;
+        data[19] = 1;
+        assert!(!contains_airdrop(&data));
+    }
+
+    #[test]
     fn multiple_tlv_records() {
         // Nearby Info + AirDrop
         let mut data = vec![0x10, 0x01, 0x03]; // Nearby Info
         data.push(0x05);
         data.push(0x12);
-        data.extend_from_slice(&[0u8; 18]); // AirDrop
+        let mut payload = [0u8; 18];
+        payload[8] = 1;
+        data.extend_from_slice(&payload); // AirDrop
         assert!(contains_airdrop(&data));
         assert_eq!(parse_tlv(&data).len(), 2);
     }

@@ -47,10 +47,10 @@ pub(crate) fn shared_rt() -> Result<&'static Runtime, String> {
     Ok(SHARED_RT.get().expect("initialized runtime"))
 }
 
-fn next_service_id() -> String {
+fn next_service_id() -> Result<String, String> {
     let mut bytes = [0u8; 6];
-    let _ = getrandom::fill(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut bytes).map_err(|e| format!("service id entropy: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 unsafe fn read_c_str(ptr: *const c_char, label: &str) -> Result<String, String> {
@@ -215,13 +215,20 @@ impl AirdropReceiverHandle {
         save_dir: PathBuf,
         register_mdns: bool,
         auto_accept: bool,
+        max_receive_bytes: u64,
+        max_receive_entries: u32,
+        max_connections: u32,
     ) -> Result<Self, String> {
         ensure_rustls_provider();
         let runtime = shared_rt()?;
         let identity = Identity::generate().map_err(|e| format!("tls identity: {e}"))?;
         let mut config = ReceiverConfig::new(computer_name.clone());
         config.model_name = model_name;
-        let options = ReceiverOptions::new(config, save_dir);
+        config.limits.max_upload_body = max_receive_bytes;
+        config.limits.extract.max_total = max_receive_bytes;
+        config.limits.extract.max_entries = max_receive_entries;
+        let mut options = ReceiverOptions::new(config, save_dir);
+        options.max_connections = max_connections as usize;
         let addr = SocketAddrV6::new(bind_ip, port, 0, scope_id);
 
         let (receiver, mut rx) = runtime
@@ -233,7 +240,7 @@ impl AirdropReceiverHandle {
             .port();
 
         let registration = if register_mdns && scope_id != 0 {
-            let instance = next_service_id();
+            let instance = next_service_id()?;
             #[cfg(target_os = "linux")]
             {
                 match crate::avahi_linux::AvahiRegistration::register(
@@ -435,6 +442,7 @@ impl AirdropReceiverHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            server_task.abort();
             let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
         });
 
@@ -574,7 +582,7 @@ fn send_payload_blocking(
     ensure_rustls_provider();
     let rt = shared_rt()?;
     rt.block_on(async move {
-        let sender = Sender::new(SenderConfig::new(sender_name, next_service_id()))
+        let sender = Sender::new(SenderConfig::new(sender_name, next_service_id()?))
             .map_err(|e| format!("sender init: {e}"))?;
         let outcome = sender
             .send(target, &payload, receiver_flags, None)
@@ -773,7 +781,7 @@ pub unsafe extern "C" fn airdrop_discover_peer(
         let target = parse_target_v6(addr_v6, scope_id, port)?;
         let rt = shared_rt()?;
         rt.block_on(async move {
-            let sender = Sender::new(SenderConfig::new("airdrop_dart", next_service_id()))
+            let sender = Sender::new(SenderConfig::new("airdrop_dart", next_service_id()?))
                 .map_err(|e| format!("sender init: {e}"))?;
             match sender
                 .discover(target)
@@ -916,7 +924,18 @@ pub unsafe extern "C" fn airdrop_send_files_start(
         let state_bg = state.clone();
 
         let task = rt.spawn(async move {
-            let sender = match Sender::new(SenderConfig::new(sender_name, next_service_id())) {
+            let service_id = match next_service_id() {
+                Ok(id) => id,
+                Err(e) => {
+                    let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    st.done = Some(SendResultDto {
+                        status: "failed",
+                        reason: Some(e),
+                    });
+                    return;
+                }
+            };
+            let sender = match Sender::new(SenderConfig::new(sender_name, service_id)) {
                 Ok(s) => s,
                 Err(e) => {
                     let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -1058,6 +1077,9 @@ pub unsafe extern "C" fn airdrop_receiver_start(
     save_dir: *const c_char,
     register_mdns: c_int,
     auto_accept: c_int,
+    max_receive_bytes: u64,
+    max_receive_entries: u32,
+    max_connections: u32,
 ) -> *mut AirdropReceiverHandle {
     let res = catch_unwind(AssertUnwindSafe(
         || -> Result<AirdropReceiverHandle, String> {
@@ -1068,6 +1090,15 @@ pub unsafe extern "C" fn airdrop_receiver_start(
             let computer_name = read_c_str(computer_name, "computer_name")?;
             let model_name = read_c_str(model_name, "model_name")?;
             let save_dir = PathBuf::from(read_c_str(save_dir, "save_dir")?);
+            if max_receive_bytes == 0 {
+                return Err("max_receive_bytes must be positive".to_string());
+            }
+            if max_receive_entries == 0 {
+                return Err("max_receive_entries must be positive".to_string());
+            }
+            if max_connections == 0 {
+                return Err("max_connections must be positive".to_string());
+            }
             AirdropReceiverHandle::start(
                 ip,
                 scope_id,
@@ -1077,6 +1108,9 @@ pub unsafe extern "C" fn airdrop_receiver_start(
                 save_dir,
                 register_mdns != 0,
                 auto_accept != 0,
+                max_receive_bytes,
+                max_receive_entries,
+                max_connections,
             )
         },
     ));
@@ -1295,6 +1329,9 @@ mod tests {
                 save_dir.as_ptr(),
                 0,
                 1,
+                1 << 30,
+                1024,
+                8,
             )
         };
         assert!(!recv.is_null());
@@ -1355,6 +1392,9 @@ mod tests {
                 save_dir.as_ptr(),
                 0,
                 0, // auto_accept = false
+                1 << 30,
+                1024,
+                8,
             )
         };
         assert!(!recv.is_null());

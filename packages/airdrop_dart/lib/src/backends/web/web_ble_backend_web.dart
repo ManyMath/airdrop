@@ -95,6 +95,7 @@ class WebBleBackend extends AirdropBackend {
   final Map<String, BleDevice> _devices = {};
   _BluetoothLEScan? _scan;
   StreamSubscription<web.Event>? _eventSub;
+  Future<void>? _startFuture;
   bool _scanning = false;
   bool _available = false;
   bool _probed = false;
@@ -140,8 +141,16 @@ class WebBleBackend extends AirdropBackend {
   }
 
   @override
-  Future<void> startScan() async {
-    if (_scanning) return;
+  Future<void> startScan() {
+    if (_scanning) return Future<void>.value();
+    final pending = _startFuture;
+    if (pending != null) return pending;
+    final started = _startScan();
+    _startFuture = started;
+    return started.whenComplete(() => _startFuture = null);
+  }
+
+  Future<void> _startScan() async {
     _devices.clear();
 
     final bt = _navigatorBluetooth;
@@ -175,6 +184,15 @@ class WebBleBackend extends AirdropBackend {
       ).listen(_onAdvertisement);
       _scanning = true;
     } catch (e) {
+      await _eventSub?.cancel();
+      _eventSub = null;
+      try {
+        _scan?.stop();
+      } catch (_) {
+        // Preserve the startup error below.
+      }
+      _scan = null;
+      _scanning = false;
       throw ScanException('Web Bluetooth requestLEScan failed: $e');
     }
   }

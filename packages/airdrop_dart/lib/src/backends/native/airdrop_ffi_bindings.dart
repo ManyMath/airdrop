@@ -167,6 +167,9 @@ external void airdropSendFree(Pointer<Void> handle);
     Pointer<Utf8>,
     Int32,
     Int32,
+    Uint64,
+    Uint32,
+    Uint32,
   )
 >(symbol: 'airdrop_receiver_start')
 external Pointer<Void> airdropReceiverStart(
@@ -178,6 +181,9 @@ external Pointer<Void> airdropReceiverStart(
   Pointer<Utf8> saveDir,
   int registerMdns,
   int autoAccept,
+  int maxReceiveBytes,
+  int maxReceiveEntries,
+  int maxConnections,
 );
 
 @Native<Uint16 Function(Pointer<Void>)>(symbol: 'airdrop_receiver_port')
