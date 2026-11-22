@@ -17,6 +17,9 @@
   testing between Linux, macOS, and Windows machines.
 - Add a bounded AWDL receiver command for physical-device interoperability
   testing.
+- Document the tested iOS 27.2.1 compatibility boundary: Network.framework
+  application-service logs do not establish a replacement wire protocol;
+  current AirDrop still uses AWDL, Bonjour, and the AirDrop HTTPS endpoints.
 
 ## 0.2.1
 

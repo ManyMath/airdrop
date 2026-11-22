@@ -45,6 +45,15 @@ await for (final event in recv.eventsStream()) {
 - **AirDrop HTTPS / mDNS (`AirdropTransfer` + `AirdropReceiver`):** Supports interactive `ASK-3` accept/decline (`autoAccept: false`, `accept(id)`, `decline(id)`, `eventsStream`), URL sharing (`sendUrls`), cancellable streaming progress file sends (`startSendFiles` -> `AirdropSendTask`), `interfaceScopeId` (Unix & Windows), and `interfaceLinkLocalIpv6`.
 - **Web (`WebBleBackend`):** On browsers supporting passive `navigator.bluetooth.requestLEScan()` (`chrome://flags/#enable-experimental-web-platform-features`), `Airdrop.backend` selects `WebBleBackend` (`priority: 50`) for Apple `0x004C` Continuity scanning, falling back to `SilentBackend` otherwise. Exposes full pure-Dart Continuity decoding and `buildBleAdvertV3`/`encodeBleAdvertV3`; native `AirdropTransfer` network operations throw `UnsupportedError`. (Note: macOS CoreBluetooth `CBPeripheralManager` strips custom `0x004C` manufacturer data, so native BLE wake advertising supports Linux BlueZ and Windows WinRT only.)
 
+### Apple OS compatibility boundary
+
+The transfer implementation uses the `_airdrop._tcp` Bonjour + HTTPS protocol
+provided by `owly-airdrop`. Loopback and non-Apple host transfers are covered by
+tests. A physical iPhone running iOS 27.2.1 was visible through BLE. Its
+Network.framework application-service logs alone do not establish a replacement
+wire protocol, but physical-Apple transfer is not claimed without an observed
+end-to-end exchange.
+
 ## Requirements
 
 - [rustup](https://rustup.rs), unless a prebuilt library is configured through `hooks.user_defines` or staged under `.dart_tool/prebuilt/<os>_<arch>/`. On the first source build the hook installs the toolchain pinned in `native/rust-toolchain.toml` (Rust 1.94.1) and the target for whatever you are building.
