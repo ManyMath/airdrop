@@ -17,6 +17,10 @@
   testing between Linux, macOS, and Windows machines.
 - Add a bounded AWDL receiver command for physical-device interoperability
   testing.
+- Discover native macOS `awdl0` peer routes and repeatedly probe reachable
+  receivers' `/Discover` endpoint on port 8770 when they do not publish
+  resolvable `_airdrop._tcp`,
+  matching current Owly's DISC-5 fallback.
 - Document the tested iOS 27.2.1 compatibility boundary: Network.framework
   application-service logs do not establish a replacement wire protocol;
   current AirDrop still uses AWDL, Bonjour, and the AirDrop HTTPS endpoints.

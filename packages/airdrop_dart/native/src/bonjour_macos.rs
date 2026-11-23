@@ -139,6 +139,9 @@ pub(crate) struct P2pPeer {
     pub scope_id: u32,
     pub port: u16,
     pub flags: u32,
+    pub computer_name: Option<String>,
+    pub model_name: Option<String>,
+    pub direct: bool,
 }
 
 struct ServiceGuard(DNSServiceRef);
@@ -417,6 +420,9 @@ unsafe extern "C" fn on_addrinfo(
             scope_id,
             port: ctx.port,
             flags: ctx.flags,
+            computer_name: None,
+            model_name: None,
+            direct: false,
         },
     );
 }

@@ -48,6 +48,9 @@ List<AirdropPeer> _decodePeers(String raw) {
       scopeId: (m['scopeId'] as num).toInt(),
       port: (m['port'] as num).toInt(),
       flags: (m['flags'] as num).toInt(),
+      computerName: m['computerName'] as String?,
+      modelName: m['modelName'] as String?,
+      direct: m['direct'] as bool? ?? false,
     );
   }).toList();
 }

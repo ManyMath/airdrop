@@ -40,19 +40,24 @@ await for (final event in recv.eventsStream()) {
 
 - **Event-driven BLE discovery (`Airdrop` + `ContinuityMessage` + `BleDevice`):** Subscribes to `btleplug` `central.events()` across BlueZ/D-Bus (Linux), CoreBluetooth (macOS/iOS), WinRT (Windows), and Android with the required host JNI integration, and decodes Apple Continuity records (`AirDrop` v1/v3 `0x05`, `Nearby Info` `0x10`, `Proximity Pairing` `0x07`, `Nearby Action` `0x0F`, `iBeacon` `0x02`) plus SHA-256 contact hash matching (`computeEmailHash`, `computePhoneHash`, `matchesEmail`, `matchesPhone`).
 - **BLE wake advertising (`AirdropTransfer.startBleWakeAdvert`):** Broadcasts Apple `0x004C` AirDrop v3 wake beacons natively on Linux (BlueZ `org.bluez.LEAdvertisingManager1`, connectable peripheral at 100 ms intervals per `BLE-5`) and Windows (WinRT `BluetoothLEAdvertisementPublisher`; note WinRT restricts advertisements to non-connectable `ADV_NONCONN_IND`).
-- **Rootless macOS P2P/AWDL discovery & registration (`AirdropTransfer.browseP2p`, `AirdropReceiver.start`):** Binds directly to macOS `libSystem` (`DNSServiceBrowse`/`Resolve`/`GetAddrInfo`/`Register`) with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL`, activating `awdl0` without root privileges; browses `awdl0` on Linux.
+- **Rootless macOS P2P/AWDL discovery & registration (`AirdropTransfer.browseP2p`, `AirdropReceiver.start`):** Binds directly to macOS `libSystem` (`DNSServiceBrowse`/`Resolve`/`GetAddrInfo`/`Register`) with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL`, activating `awdl0` without root privileges. Discovery also probes reachable native AWDL peer routes directly on port 8770 when an Apple receiver is present without resolvable AirDrop mDNS, matching current Owly's DISC-5 behavior. Linux browses `awdl0` supplied by Owly.
 - **Linux Avahi D-Bus mDNS coexistence:** When `avahi-daemon` is running on Linux, `_airdrop._tcp` registration and browsing automatically use `org.freedesktop.Avahi` over system D-Bus to avoid `:5353` socket contention, falling back to `owly-airdrop` mDNS otherwise.
 - **AirDrop HTTPS / mDNS (`AirdropTransfer` + `AirdropReceiver`):** Supports interactive `ASK-3` accept/decline (`autoAccept: false`, `accept(id)`, `decline(id)`, `eventsStream`), URL sharing (`sendUrls`), cancellable streaming progress file sends (`startSendFiles` -> `AirdropSendTask`), `interfaceScopeId` (Unix & Windows), and `interfaceLinkLocalIpv6`.
 - **Web (`WebBleBackend`):** On browsers supporting passive `navigator.bluetooth.requestLEScan()` (`chrome://flags/#enable-experimental-web-platform-features`), `Airdrop.backend` selects `WebBleBackend` (`priority: 50`) for Apple `0x004C` Continuity scanning, falling back to `SilentBackend` otherwise. Exposes full pure-Dart Continuity decoding and `buildBleAdvertV3`/`encodeBleAdvertV3`; native `AirdropTransfer` network operations throw `UnsupportedError`. (Note: macOS CoreBluetooth `CBPeripheralManager` strips custom `0x004C` manufacturer data, so native BLE wake advertising supports Linux BlueZ and Windows WinRT only.)
 
-### Apple OS compatibility boundary
+### Apple OS interoperability status
 
 The transfer implementation uses the `_airdrop._tcp` Bonjour + HTTPS protocol
 provided by `owly-airdrop`. Loopback and non-Apple host transfers are covered by
-tests. A physical iPhone running iOS 27.2.1 was visible through BLE. Its
-Network.framework application-service logs alone do not establish a replacement
-wire protocol, but physical-Apple transfer is not claimed without an observed
-end-to-end exchange.
+tests. A physical iPhone running iOS 27.2.1 was visible through BLE and as a
+native AWDL route even when it did not publish resolvable AirDrop mDNS. The
+direct DISC-5 fallback handles the missing-DNS-SD part once the receiver is
+awake and serving port 8770. A standalone macOS process still cannot emit the
+Apple `0x004c` manufacturer advertisement through CoreBluetooth, so waking an
+idle iPhone may require an Apple AirDrop browser on the same Mac. Receiving
+from the phone still requires its share sheet to resolve the registered P2P
+service and pass `POST /Discover`; diagnose that path directly rather than
+treating an empty mDNS browse as protocol removal.
 
 ## Requirements
 

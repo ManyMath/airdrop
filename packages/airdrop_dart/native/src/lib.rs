@@ -4,6 +4,8 @@
 mod android_jni;
 #[cfg(target_os = "linux")]
 mod avahi_linux;
+#[cfg(target_os = "macos")]
+mod awdl_peers_macos;
 mod ble_adv;
 #[cfg(target_os = "macos")]
 mod bonjour_macos;

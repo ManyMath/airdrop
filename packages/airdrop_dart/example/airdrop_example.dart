@@ -29,8 +29,10 @@ Future<void> main(List<String> args) async {
     print('${peers.length} P2P peer(s):');
     for (final p in peers) {
       print(
-        '  ${p.instance} (${p.host}) [${p.address}%${p.scopeId}]:${p.port} '
-        'flags=0x${p.flags.toRadixString(16)}',
+        '  ${p.computerName ?? p.instance} (${p.modelName ?? p.host}) '
+        '[${p.address}%${p.scopeId}]:${p.port} '
+        'flags=0x${p.flags.toRadixString(16)} '
+        'source=${p.direct ? 'direct' : 'mdns'}',
       );
     }
     return;

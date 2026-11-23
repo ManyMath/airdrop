@@ -9,6 +9,23 @@ import 'package:airdrop_dart/airdrop_dart.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('AirdropPeer represents direct AWDL discovery metadata', () {
+    const peer = AirdropPeer(
+      instance: 'direct-fe801',
+      host: 'Joshua’s iPhone',
+      address: 'fe80::1',
+      scopeId: 16,
+      port: 8770,
+      flags: 0x08b,
+      computerName: 'Joshua’s iPhone',
+      modelName: 'iPhone',
+      direct: true,
+    );
+    expect(peer.computerName, 'Joshua’s iPhone');
+    expect(peer.modelName, 'iPhone');
+    expect(peer.direct, isTrue);
+  });
+
   test(
     'AirdropTransfer exposes owly-airdrop support and matches pure-Dart v3 advert builder',
     () {

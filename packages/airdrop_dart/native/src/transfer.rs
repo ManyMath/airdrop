@@ -12,6 +12,8 @@ use owly_airdrop::driver::receiver::{
 };
 use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
+#[cfg(target_os = "macos")]
+use owly_airdrop::proto::mdns::SUPPORTS_DVZIP;
 use owly_airdrop::proto::mdns::{BrowseEvent, Service, RECEIVER_FLAGS};
 use owly_airdrop::proto::messages::Offer;
 use owly_airdrop::proto::receiver::Config as ReceiverConfig;
@@ -94,6 +96,11 @@ struct MdnsPeerDto {
     scope_id: u32,
     port: u16,
     flags: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    computer_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_name: Option<String>,
+    direct: bool,
 }
 
 #[derive(Serialize)]
@@ -532,6 +539,9 @@ fn browse_scope_sync(scope_id: u32, timeout_ms: u32) -> Result<Vec<MdnsPeerDto>,
                 scope_id: p.scope_id,
                 port: p.port,
                 flags: p.flags,
+                computer_name: None,
+                model_name: None,
+                direct: false,
             })
             .collect());
     }
@@ -559,6 +569,9 @@ fn browse_scope_sync(scope_id: u32, timeout_ms: u32) -> Result<Vec<MdnsPeerDto>,
                                 scope_id,
                                 port: f.port,
                                 flags: f.flags,
+                                computer_name: None,
+                                model_name: None,
+                                direct: false,
                             },
                         );
                     }
@@ -571,6 +584,90 @@ fn browse_scope_sync(scope_id: u32, timeout_ms: u32) -> Result<Vec<MdnsPeerDto>,
         }
         Ok(found.into_values().collect())
     })
+}
+
+/// Probe native AWDL neighbor routes directly, as current Owly does under
+/// DISC-5. Apple receivers can be awake and reachable without publishing an
+/// `_airdrop._tcp` record that a third-party process can resolve.
+#[cfg(target_os = "macos")]
+async fn discover_awdl_route_peers(
+    timeout: Duration,
+) -> Result<Vec<crate::bonjour_macos::P2pPeer>, String> {
+    use futures_util::{stream, StreamExt};
+
+    let awdl = CString::new("awdl0").expect("static interface name");
+    let scope_id = unsafe { libc::if_nametoindex(awdl.as_ptr()) };
+    if scope_id == 0 {
+        return Err("awdl0 interface not found".to_string());
+    }
+
+    // Keep one TLS connector and sender identity for the whole browse. Route
+    // snapshots are sampled frequently, and rebuilding rustls state for every
+    // peer on every pass is both wasteful and gives one browse many SenderIDs.
+    let sender = Arc::new(
+        Sender::new(SenderConfig::new("airdrop_dart", next_service_id()?))
+            .map_err(|e| format!("sender init: {e}"))?,
+    );
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut found: HashMap<Ipv6Addr, crate::bonjour_macos::P2pPeer> = HashMap::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+
+        let addresses = crate::awdl_peers_macos::list_awdl_peer_addresses(scope_id)?
+            .into_iter()
+            .filter(|address| !found.contains_key(address))
+            .take(128)
+            .collect::<Vec<_>>();
+        let probe_timeout = remaining.min(Duration::from_millis(1500));
+        let attempts = stream::iter(addresses.into_iter().map(|address| {
+            let sender = sender.clone();
+            async move {
+                let target = SocketAddrV6::new(address, 8770, 0, scope_id);
+                let response =
+                    match tokio::time::timeout(probe_timeout, sender.discover(target)).await {
+                        Ok(Ok(Some(response))) => response,
+                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(None),
+                    };
+                Ok::<_, String>(Some((address, response)))
+            }
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+
+        for (address, response) in attempts.into_iter().filter_map(Result::ok).flatten() {
+            let computer_name = response.computer_name;
+            let model_name = response.model_name;
+            found.insert(
+                address,
+                crate::bonjour_macos::P2pPeer {
+                    instance: format!("direct-{}", address.to_string().replace(':', "")),
+                    host: computer_name.clone(),
+                    address,
+                    scope_id,
+                    port: 8770,
+                    // Current Owly chooses DVZip when TXT flags are unknown.
+                    flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+                    computer_name: Some(computer_name),
+                    model_name,
+                    direct: true,
+                },
+            );
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
+    }
+
+    let mut peers = found.into_values().collect::<Vec<_>>();
+    peers.sort_by_key(|peer| peer.address);
+    Ok(peers)
 }
 
 fn send_payload_blocking(
@@ -723,7 +820,33 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
         {
             let rt = shared_rt()?;
             let timeout = Duration::from_millis(u64::from(timeout_ms.max(50)));
-            let peers = rt.block_on(crate::bonjour_macos::browse_airdrop_p2p(timeout))?;
+            let (bonjour, direct) = rt.block_on(async {
+                tokio::join!(
+                    crate::bonjour_macos::browse_airdrop_p2p(timeout),
+                    discover_awdl_route_peers(timeout)
+                )
+            });
+            let mut merged = HashMap::new();
+            if let Ok(peers) = direct.as_ref() {
+                for peer in peers {
+                    merged.insert((peer.address, peer.scope_id), peer.clone());
+                }
+            }
+            if let Ok(peers) = bonjour.as_ref() {
+                // A resolved DNS-SD service carries an authoritative port and
+                // capability flags, so it wins over a direct DISC-5 probe.
+                for peer in peers {
+                    merged.insert((peer.address, peer.scope_id), peer.clone());
+                }
+            }
+            if merged.is_empty() && bonjour.is_err() && direct.is_err() {
+                return Err(format!(
+                    "Bonjour P2P failed: {}; direct AWDL discovery failed: {}",
+                    bonjour.unwrap_err(),
+                    direct.unwrap_err()
+                ));
+            }
+            let peers = merged.into_values().collect::<Vec<_>>();
             Ok(peers
                 .into_iter()
                 .map(|p| MdnsPeerDto {
@@ -733,6 +856,9 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
                     scope_id: p.scope_id,
                     port: p.port,
                     flags: p.flags,
+                    computer_name: p.computer_name,
+                    model_name: p.model_name,
+                    direct: p.direct,
                 })
                 .collect())
         }

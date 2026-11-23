@@ -16,6 +16,9 @@ class AirdropPeer {
     required this.scopeId,
     required this.port,
     required this.flags,
+    this.computerName,
+    this.modelName,
+    this.direct = false,
   });
 
   final String instance;
@@ -24,6 +27,17 @@ class AirdropPeer {
   final int scopeId;
   final int port;
   final int flags;
+
+  /// Name returned by the receiver's `POST /Discover`, when direct AWDL
+  /// discovery was needed because no resolvable DNS-SD service was present.
+  final String? computerName;
+
+  /// Model returned by `POST /Discover`, when supplied by the receiver.
+  final String? modelName;
+
+  /// Whether this peer was found through the AWDL route-table fallback rather
+  /// than a resolved `_airdrop._tcp` service.
+  final bool direct;
 }
 
 /// Information returned by an AirDrop receiver on `POST /Discover`.
@@ -215,8 +229,12 @@ class AirdropTransfer {
     return impl.browseMdns(scopeId: scopeId, timeout: timeout);
   }
 
-  /// Browses `_airdrop._tcp` over native peer-to-peer Wi-Fi / AWDL
-  /// (macOS Bonjour P2P/AWDL rootless, Linux `awdl0`).
+  /// Discovers AirDrop receivers over native peer-to-peer Wi-Fi / AWDL.
+  ///
+  /// macOS combines Bonjour P2P browsing with direct `/Discover` probes of
+  /// native `awdl0` peers, because current Apple receivers may be present on
+  /// AWDL without a resolvable `_airdrop._tcp` instance. Linux browses mDNS on
+  /// the `awdl0` supplied by Owly.
   static Future<List<AirdropPeer>> browseP2p({
     Duration timeout = const Duration(seconds: 3),
   }) => impl.browseP2p(timeout: timeout);
