@@ -54,10 +54,14 @@ native AWDL route even when it did not publish resolvable AirDrop mDNS. The
 direct DISC-5 fallback handles the missing-DNS-SD part once the receiver is
 awake and serving port 8770. A standalone macOS process still cannot emit the
 Apple `0x004c` manufacturer advertisement through CoreBluetooth, so waking an
-idle iPhone may require an Apple AirDrop browser on the same Mac. Receiving
-from the phone still requires its share sheet to resolve the registered P2P
-service and pass `POST /Discover`; diagnose that path directly rather than
-treating an empty mDNS browse as protocol removal.
+idle iPhone may require an Apple AirDrop browser on the same Mac. Physical
+iPhone-to-Linux receiving is verified on a tested Owly `awdl0`: Linux
+receiver registration uses Owly's repeated AWDL mDNS bursts rather than
+ordinary Avahi announcements, and iOS 27.2.1 completed discovery and transfer
+to `DartIntegrationReceiver`. A second custom receiver on a Mac's existing
+Apple AWDL identity was not shown separately by the same iPhone; use a distinct
+Owly/AWDL host for receiver interoperability tests rather than treating that
+same-host UI suppression as a wire-protocol failure.
 
 ## Requirements
 

@@ -12,6 +12,8 @@ use owly_airdrop::driver::receiver::{
 };
 use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
+#[cfg(target_os = "linux")]
+use owly_airdrop::proto::mdns::Burst;
 #[cfg(target_os = "macos")]
 use owly_airdrop::proto::mdns::SUPPORTS_DVZIP;
 use owly_airdrop::proto::mdns::{BrowseEvent, Service, RECEIVER_FLAGS};
@@ -53,6 +55,35 @@ fn next_service_id() -> Result<String, String> {
     let mut bytes = [0u8; 6];
     getrandom::fill(&mut bytes).map_err(|e| format!("service id entropy: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(target_os = "linux")]
+fn interface_name(scope_id: u32) -> Option<String> {
+    let mut name = [0 as std::ffi::c_char; libc::IF_NAMESIZE];
+    let ptr = unsafe { libc::if_indextoname(scope_id, name.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn is_awdl_interface_name(name: &str) -> bool {
+    name.starts_with("awdl")
+}
+
+#[cfg(target_os = "linux")]
+fn awdl_mdns_burst(scope_id: u32) -> Option<Burst> {
+    interface_name(scope_id)
+        .filter(|name| is_awdl_interface_name(name))
+        .map(|_| Burst {
+            count: 64,
+            interval: Duration::from_micros(16_400),
+            pause: Duration::from_secs(3),
+        })
 }
 
 unsafe fn read_c_str(ptr: *const c_char, label: &str) -> Result<String, String> {
@@ -194,8 +225,11 @@ fn register_owly_mdns(
         addr,
         flags: RECEIVER_FLAGS,
     };
+    let mdns = Mdns::new(scope_id);
+    #[cfg(target_os = "linux")]
+    let mdns = mdns.with_burst(awdl_mdns_burst(scope_id));
     let reg = runtime
-        .block_on(Mdns::new(scope_id).register(service))
+        .block_on(mdns.register(service))
         .map_err(|e| format!("mDNS register on scope {scope_id}: {e}"))?;
     Ok(MdnsRegistration::Owly(reg))
 }
@@ -250,21 +284,32 @@ impl AirdropReceiverHandle {
             let instance = next_service_id()?;
             #[cfg(target_os = "linux")]
             {
-                match crate::avahi_linux::AvahiRegistration::register(
-                    scope_id,
-                    &instance,
-                    actual_port,
-                    RECEIVER_FLAGS,
-                ) {
-                    Ok(reg) => Some(MdnsRegistration::Avahi(reg)),
-                    Err(_) => Some(register_owly_mdns(
+                if awdl_mdns_burst(scope_id).is_some() {
+                    Some(register_owly_mdns(
                         runtime,
                         scope_id,
                         instance,
                         computer_name,
                         actual_port,
                         bind_ip,
-                    )?),
+                    )?)
+                } else {
+                    match crate::avahi_linux::AvahiRegistration::register(
+                        scope_id,
+                        &instance,
+                        actual_port,
+                        RECEIVER_FLAGS,
+                    ) {
+                        Ok(reg) => Some(MdnsRegistration::Avahi(reg)),
+                        Err(_) => Some(register_owly_mdns(
+                            runtime,
+                            scope_id,
+                            instance,
+                            computer_name,
+                            actual_port,
+                            bind_ip,
+                        )?),
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -839,12 +884,13 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
                     merged.insert((peer.address, peer.scope_id), peer.clone());
                 }
             }
-            if merged.is_empty() && bonjour.is_err() && direct.is_err() {
-                return Err(format!(
-                    "Bonjour P2P failed: {}; direct AWDL discovery failed: {}",
-                    bonjour.unwrap_err(),
-                    direct.unwrap_err()
-                ));
+            if merged.is_empty() {
+                if let (Err(bonjour_error), Err(direct_error)) = (bonjour, direct) {
+                    return Err(format!(
+                        "Bonjour P2P failed: {bonjour_error}; direct AWDL discovery failed: \
+                         {direct_error}"
+                    ));
+                }
             }
             let peers = merged.into_values().collect::<Vec<_>>();
             Ok(peers
@@ -1411,6 +1457,15 @@ mod tests {
             let lo = CString::new("lo").unwrap();
             assert_ne!(unsafe { airdrop_interface_scope_id(lo.as_ptr()) }, 0);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn awdl_interface_names_select_burst_announcements() {
+        assert!(is_awdl_interface_name("awdl0"));
+        assert!(is_awdl_interface_name("awdl-test"));
+        assert!(!is_awdl_interface_name("wlan0"));
+        assert!(!is_awdl_interface_name("lo"));
     }
 
     #[test]

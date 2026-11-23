@@ -19,11 +19,15 @@
   testing.
 - Discover native macOS `awdl0` peer routes and repeatedly probe reachable
   receivers' `/Discover` endpoint on port 8770 when they do not publish
-  resolvable `_airdrop._tcp`,
-  matching current Owly's DISC-5 fallback.
-- Document the tested iOS 27.2.1 compatibility boundary: Network.framework
-  application-service logs do not establish a replacement wire protocol;
-  current AirDrop still uses AWDL, Bonjour, and the AirDrop HTTPS endpoints.
+  resolvable `_airdrop._tcp`, matching current Owly's DISC-5 fallback.
+- Correct the iOS 27.2.1 test interpretation: Network.framework application-
+  service logs do not establish a replacement wire protocol; current AirDrop
+  still uses AWDL, Bonjour discovery, and the AirDrop HTTPS endpoints.
+- Use Owly's repeated mDNS burst schedule for Linux `awdl*` receiver
+  registration instead of Avahi's ordinary LAN announcements. A physical
+  iPhone 16 Pro on iOS 27.2.1 discovered `DartIntegrationReceiver`, completed
+  `/Discover`, `/Ask`, and `/Upload`, and delivered a hash-verified JPEG over
+  an MT7612U-backed `awdl0` interface after this change.
 
 ## 0.2.1
 
