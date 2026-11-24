@@ -35,7 +35,7 @@ jni = "0.19"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Devices_Bluetooth_Advertisement", "Foundation", "Foundation_Collections", "Storage_Streams"] }
-windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_NetworkManagement_IpHelper"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -9,6 +9,7 @@ mod awdl_peers_apple;
 mod ble_adv;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod bonjour_apple;
+mod capabilities;
 mod continuity;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod darwin_awdl;
@@ -18,6 +19,7 @@ mod scanner;
 mod transfer;
 
 pub use ble_adv::{airdrop_ble_advertiser_start, airdrop_ble_advertiser_stop};
+pub use capabilities::airdrop_probe_capabilities;
 pub use transfer::{
     airdrop_browse_mdns, airdrop_browse_p2p, airdrop_build_ble_advert_v3, airdrop_bytes_free,
     airdrop_discover_peer, airdrop_interface_ipv6_link_local, airdrop_interface_scope_id,

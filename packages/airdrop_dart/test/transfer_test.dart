@@ -6,6 +6,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:airdrop/airdrop.dart';
+import 'package:crypto/crypto.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -319,4 +320,114 @@ void main() {
       expect(status.error, isNotNull);
     }
   });
+
+  test(
+    'torture matrix: multi-file, nested dirs, empty file, NFC/NFD/CJK/emoji Unicode, and DVZip streaming SHA-256',
+    () async {
+      final recvDir = await Directory.systemTemp.createTemp(
+        'airdrop_torture_rx_',
+      );
+      final sendDir = await Directory.systemTemp.createTemp(
+        'airdrop_torture_tx_',
+      );
+
+      final fileA = File('${sendDir.path}/multi_1.txt')
+        ..writeAsStringSync('alpha-content-1');
+      final fileB = File('${sendDir.path}/multi_2.txt')
+        ..writeAsStringSync('beta-content-2');
+      final emptyFile = File('${sendDir.path}/zero.bin')..writeAsBytesSync([]);
+      final unicodeNfc = File(
+        '${sendDir.path}/caf\u00e9_\u{1f680}_\u65e5\u672c\u8a9e.txt',
+      )..writeAsStringSync('nfc-emoji-cjk');
+      final unicodeNfd = File('${sendDir.path}/cafe\u0301_nfd.txt')
+        ..writeAsStringSync('nfd-payload');
+
+      final tree = Directory('${sendDir.path}/tree');
+      await Directory('${tree.path}/nested/leaf').create(recursive: true);
+      final deepFile = File('${tree.path}/nested/leaf/deep.bin')
+        ..writeAsBytesSync(List<int>.generate(4096, (i) => (i * 29) & 0xff));
+
+      // 1 MiB incompressible bytes for DVZip streaming progress check.
+      final dvBytes = Uint8List(1 << 20);
+      var seed = 0x5eed12345678;
+      for (var i = 0; i < dvBytes.length; i++) {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        dvBytes[i] = (seed >> 16) & 0xff;
+      }
+      final dvFile = File('${sendDir.path}/incompressible_dvzip.bin')
+        ..writeAsBytesSync(dvBytes);
+
+      final receiver = await AirdropReceiver.start(
+        bindAddress: '::1',
+        port: 0,
+        computerName: 'TortureRx',
+        saveDir: recvDir.path,
+        autoAccept: true,
+        maxReceiveBytes: 8 << 20,
+        maxReceiveEntries: 64,
+        maxConnections: 8,
+      );
+
+      try {
+        for (final paths in [
+          [fileA.path, fileB.path],
+          [emptyFile.path, unicodeNfc.path, unicodeNfd.path],
+          [tree.path],
+        ]) {
+          final res = await AirdropTransfer.sendFiles(
+            address: '::1',
+            port: receiver.port,
+            senderName: 'TortureSender',
+            paths: paths,
+          );
+          expect(res.status, AirdropSendStatus.delivered);
+        }
+
+        final dvTask = await AirdropTransfer.startSendFiles(
+          address: '::1',
+          port: receiver.port,
+          receiverFlags: 0x489, // RECEIVER_FLAGS | SUPPORTS_DVZIP
+          senderName: 'DvZipSender',
+          paths: [dvFile.path],
+        );
+        final snaps = await dvTask
+            .progressStream(pollInterval: const Duration(milliseconds: 10))
+            .toList();
+        dvTask.dispose();
+        expect(snaps.last.result?.status, AirdropSendStatus.delivered);
+        for (var i = 1; i < snaps.length; i++) {
+          expect(snaps[i].sentBytes >= snaps[i - 1].sentBytes, isTrue);
+        }
+
+        void expectShaMatch(File src, File dst) {
+          expect(dst.existsSync(), isTrue, reason: '${dst.path} missing');
+          expect(
+            sha256.convert(dst.readAsBytesSync()).toString(),
+            sha256.convert(src.readAsBytesSync()).toString(),
+          );
+        }
+
+        expectShaMatch(fileA, File('${recvDir.path}/multi_1.txt'));
+        expectShaMatch(fileB, File('${recvDir.path}/multi_2.txt'));
+        expectShaMatch(emptyFile, File('${recvDir.path}/zero.bin'));
+        expectShaMatch(
+          unicodeNfc,
+          File('${recvDir.path}/caf\u00e9_\u{1f680}_\u65e5\u672c\u8a9e.txt'),
+        );
+        expectShaMatch(unicodeNfd, File('${recvDir.path}/cafe\u0301_nfd.txt'));
+        expectShaMatch(
+          deepFile,
+          File('${recvDir.path}/tree/nested/leaf/deep.bin'),
+        );
+        expectShaMatch(
+          dvFile,
+          File('${recvDir.path}/incompressible_dvzip.bin'),
+        );
+      } finally {
+        await receiver.stop();
+        await recvDir.delete(recursive: true);
+        await sendDir.delete(recursive: true);
+      }
+    },
+  );
 }

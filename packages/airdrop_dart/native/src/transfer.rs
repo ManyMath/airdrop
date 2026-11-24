@@ -1701,6 +1701,7 @@ pub unsafe extern "C" fn airdrop_bytes_free(ptr: *mut u8, len: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use owly_airdrop::proto::mdns::SUPPORTS_DVZIP;
     use std::ffi::CString;
 
     fn take_json(ptr: *mut c_char) -> serde_json::Value {
@@ -2016,6 +2017,619 @@ mod tests {
             std::fs::read(tmp_recv.path().join("quickshare-sim.bin")).unwrap(),
             payload
         );
+
+        airdrop_receiver_stop(recv);
+    }
+
+    fn tls_roundtrip_http(port: u16, requests: &[&[u8]]) -> Vec<u8> {
+        use std::io::{Read, Write};
+        use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
+
+        ensure_rustls_provider();
+        let cfg = owly_airdrop::driver::tls::client_config(None).unwrap();
+        let mut conn =
+            rustls::ClientConnection::new(cfg, owly_airdrop::driver::tls::server_name()).unwrap();
+        let addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+        let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        for req in requests {
+            if stream.write_all(req).is_err() || stream.flush().is_err() {
+                break;
+            }
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        if out.windows(4).any(|w| w == b"\r\n\r\n") && out.len() < 4096 {
+                            // Allow brief extra read for body / close, then return.
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        out
+    }
+
+    fn gzip_odc_archive(entries: &[(owly_airdrop::proto::archive::cpio::Entry, &[u8])]) -> Vec<u8> {
+        use owly_airdrop::proto::archive::cpio::{odc_header, odc_trailer};
+
+        let mut raw = Vec::new();
+        for (entry, data) in entries {
+            raw.extend_from_slice(&odc_header(entry));
+            raw.extend_from_slice(data);
+        }
+        raw.extend_from_slice(&odc_trailer());
+
+        // Minimal RFC 1952 gzip wrapping RFC 1951 uncompressed DEFLATE block(s)
+        // so dev tests do not add extra crate dependencies or alter Cargo.lock.
+        let mut gz = Vec::with_capacity(raw.len() + 32);
+        gz.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03]);
+        if raw.is_empty() {
+            gz.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        } else {
+            let chunks = raw.chunks(u16::MAX as usize);
+            let total_chunks = chunks.len();
+            for (idx, chunk) in chunks.enumerate() {
+                let is_last = idx + 1 == total_chunks;
+                let len = chunk.len() as u16;
+                let nlen = !len;
+                gz.push(u8::from(is_last));
+                gz.extend_from_slice(&len.to_le_bytes());
+                gz.extend_from_slice(&nlen.to_le_bytes());
+                gz.extend_from_slice(chunk);
+            }
+        }
+        let mut crc = 0xffff_ffffu32;
+        for &byte in &raw {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
+            }
+        }
+        gz.extend_from_slice(&(!crc).to_le_bytes());
+        gz.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        gz
+    }
+
+    #[test]
+    fn raw_malformed_tls_http_and_replay_leave_receiver_healthy() {
+        use std::io::Write;
+        use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
+
+        let tmp_recv = tempfile::tempdir().unwrap();
+        let tmp_send = tempfile::tempdir().unwrap();
+        let valid_file = tmp_send.path().join("after_torture.txt");
+        std::fs::write(&valid_file, b"ok-after-malformed").unwrap();
+
+        let bind = CString::new("::1").unwrap();
+        let r_name = CString::new("TortureRx").unwrap();
+        let r_model = CString::new("Linux").unwrap();
+        let save_dir = CString::new(tmp_recv.path().to_str().unwrap()).unwrap();
+
+        let recv = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                r_name.as_ptr(),
+                r_model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                1,
+                1 << 20,
+                16,
+                4,
+            )
+        };
+        assert!(!recv.is_null());
+        let port = airdrop_receiver_port(recv);
+
+        // 1. Truncated/garbage raw TCP bytes instead of TLS ClientHello.
+        let addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+        if let Ok(mut raw_tcp) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            let _ = raw_tcp.write_all(b"NOT-A-TLS-CLIENT-HELLO\r\n");
+            let _ = raw_tcp.flush();
+        }
+
+        // 2. Unknown HTTP route over valid TLS.
+        let unknown_req =
+            owly_airdrop::proto::http::post_head("/UnknownRoute", &[("Content-Length", "0")]);
+        let resp_unknown = tls_roundtrip_http(port, &[&unknown_req]);
+        assert!(
+            resp_unknown.is_empty()
+                || String::from_utf8_lossy(&resp_unknown).contains("400")
+                || String::from_utf8_lossy(&resp_unknown).contains("404"),
+            "unexpected unknown route response: {:?}",
+            String::from_utf8_lossy(&resp_unknown)
+        );
+
+        // 3. Corrupt bplist on /Ask.
+        let mut bad_ask = owly_airdrop::proto::http::post_head(
+            "/Ask",
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("Content-Length", "9"),
+            ],
+        );
+        bad_ask.extend_from_slice(b"notbplist");
+        let resp_bad_ask = tls_roundtrip_http(port, &[&bad_ask]);
+        assert!(
+            resp_bad_ask.is_empty()
+                || String::from_utf8_lossy(&resp_bad_ask).contains("400")
+                || String::from_utf8_lossy(&resp_bad_ask).contains("404"),
+        );
+
+        // 4. Unsolicited /Upload without an accepted /Ask (replay / state skip).
+        let fake_upload = owly_airdrop::proto::http::post_head(
+            "/Upload",
+            &[
+                ("Content-Type", "application/x-cpio"),
+                ("Content-Length", "4"),
+            ],
+        );
+        let mut fake_req = fake_upload;
+        fake_req.extend_from_slice(b"\x1f\x8b\x08\x00");
+        let _ = tls_roundtrip_http(port, &[&fake_req]);
+
+        // 5. Receiver remains healthy and delivers a subsequent valid transfer.
+        let s_name = CString::new("CleanSender").unwrap();
+        let paths_json =
+            CString::new(serde_json::to_string(&vec![valid_file.to_str().unwrap()]).unwrap())
+                .unwrap();
+        let send_val = take_json(unsafe {
+            airdrop_send_files(
+                bind.as_ptr(),
+                0,
+                port,
+                RECEIVER_FLAGS,
+                s_name.as_ptr(),
+                paths_json.as_ptr(),
+            )
+        });
+        assert_eq!(send_val["status"], "delivered");
+        assert_eq!(
+            std::fs::read(tmp_recv.path().join("after_torture.txt")).unwrap(),
+            b"ok-after-malformed"
+        );
+
+        airdrop_receiver_stop(recv);
+    }
+
+    #[test]
+    fn cpio_traversal_symlink_and_duplicate_entries_never_escape_dest() {
+        use owly_airdrop::proto::archive::cpio::Entry;
+        use owly_airdrop::proto::messages::{AskFile, AskRequest};
+
+        let outer = tempfile::tempdir().unwrap();
+        let dest = outer.path().join("inbox");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let bind = CString::new("::1").unwrap();
+        let r_name = CString::new("SandboxRx").unwrap();
+        let r_model = CString::new("Linux").unwrap();
+        let save_dir = CString::new(dest.to_str().unwrap()).unwrap();
+
+        let recv = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                r_name.as_ptr(),
+                r_model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                1,
+                1 << 20,
+                64,
+                4,
+            )
+        };
+        assert!(!recv.is_null());
+        let port = airdrop_receiver_port(recv);
+
+        for (idx, (bad_name, mode)) in [
+            ("../escaped.txt", 0o100644u32),
+            ("/abs_escaped.txt", 0o100644u32),
+            ("./symlink_escape", 0o120000u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ask = AskRequest {
+                transfer_id: Some(format!("00000000-0000-4000-8000-00000000000{}", idx + 1)),
+                transfer_type: None,
+                sender_computer_name: "MaliciousPeer".into(),
+                sender_model_name: "Test".into(),
+                sender_id: "010203040506".into(),
+                bundle_id: "com.apple.finder".into(),
+                sender_record: None,
+                file_icon: None,
+                described: String::new(),
+                offer: Offer::Files(vec![AskFile {
+                    name: "payload.txt".into(),
+                    file_type: "public.plain-text".into(),
+                    size: Some(4),
+                    bom_path: "./payload.txt".into(),
+                    is_directory: false,
+                }]),
+            };
+            let ask_bytes = owly_airdrop::proto::plist::to_bytes(&ask.to_plist());
+            let mut ask_req = owly_airdrop::proto::http::post_head(
+                "/Ask",
+                &[
+                    ("Content-Type", "application/octet-stream"),
+                    ("Connection", "keep-alive"),
+                    ("Content-Length", &ask_bytes.len().to_string()),
+                ],
+            );
+            ask_req.extend_from_slice(&ask_bytes);
+
+            let archive = gzip_odc_archive(&[(
+                Entry {
+                    name: bad_name.into(),
+                    mode,
+                    size: 4,
+                    nlink: 1,
+                    ino: 1,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                },
+                b"pwnd",
+            )]);
+            let mut up_req = owly_airdrop::proto::http::post_head(
+                "/Upload",
+                &[
+                    ("Content-Type", "application/x-cpio"),
+                    ("Content-Length", &archive.len().to_string()),
+                ],
+            );
+            up_req.extend_from_slice(&archive);
+
+            let resp = tls_roundtrip_http(port, &[&ask_req, &up_req]);
+            let resp_text = String::from_utf8_lossy(&resp);
+            assert!(
+                !resp_text.ends_with("200 OK\r\n\r\n"),
+                "malicious CPIO entry {bad_name} must not succeed: {resp_text}"
+            );
+        }
+
+        // Duplicate entry inside one CPIO archive must also fail without clobbering.
+        let ask_dup = AskRequest {
+            transfer_id: Some("00000000-0000-4000-8000-000000000004".into()),
+            transfer_type: None,
+            sender_computer_name: "DupPeer".into(),
+            sender_model_name: "Test".into(),
+            sender_id: "010203040507".into(),
+            bundle_id: "com.apple.finder".into(),
+            sender_record: None,
+            file_icon: None,
+            described: String::new(),
+            offer: Offer::Files(vec![AskFile {
+                name: "dup.txt".into(),
+                file_type: "public.plain-text".into(),
+                size: Some(4),
+                bom_path: "./dup.txt".into(),
+                is_directory: false,
+            }]),
+        };
+        let ask_dup_bytes = owly_airdrop::proto::plist::to_bytes(&ask_dup.to_plist());
+        let mut ask_dup_req = owly_airdrop::proto::http::post_head(
+            "/Ask",
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("Connection", "keep-alive"),
+                ("Content-Length", &ask_dup_bytes.len().to_string()),
+            ],
+        );
+        ask_dup_req.extend_from_slice(&ask_dup_bytes);
+        let dup_archive = gzip_odc_archive(&[
+            (
+                Entry {
+                    name: "./dup.txt".into(),
+                    mode: 0o100644,
+                    size: 4,
+                    nlink: 1,
+                    ino: 1,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                },
+                b"one!",
+            ),
+            (
+                Entry {
+                    name: "./dup.txt".into(),
+                    mode: 0o100644,
+                    size: 4,
+                    nlink: 1,
+                    ino: 2,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                },
+                b"two!",
+            ),
+        ]);
+        let mut up_dup_req = owly_airdrop::proto::http::post_head(
+            "/Upload",
+            &[
+                ("Content-Type", "application/x-cpio"),
+                ("Content-Length", &dup_archive.len().to_string()),
+            ],
+        );
+        up_dup_req.extend_from_slice(&dup_archive);
+        let dup_resp = tls_roundtrip_http(port, &[&ask_dup_req, &up_dup_req]);
+        assert!(
+            dup_resp.windows(6).filter(|w| *w == b"200 OK").count() <= 1,
+            "duplicate CPIO upload must not return 200 OK"
+        );
+
+        assert!(!outer.path().join("escaped.txt").exists());
+        assert!(!dest.join("dup.txt").exists());
+        airdrop_receiver_stop(recv);
+    }
+
+    #[test]
+    fn replay_upload_limits_and_dvzip_streaming_are_enforced() {
+        let tmp_recv = tempfile::tempdir().unwrap();
+        let tmp_send = tempfile::tempdir().unwrap();
+
+        // Incompressible 512 KiB file for DVZip (0x489) streaming + limit tests.
+        let mut big_bytes = vec![0u8; 512 * 1024];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for b in &mut big_bytes {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 32) as u8;
+        }
+        let big_file = tmp_send.path().join("dvzip_stream.bin");
+        std::fs::write(&big_file, &big_bytes).unwrap();
+
+        let small_file = tmp_send.path().join("tiny.txt");
+        std::fs::write(&small_file, b"tiny-ok").unwrap();
+
+        let bind = CString::new("::1").unwrap();
+        let r_name = CString::new("LimitRx").unwrap();
+        let r_model = CString::new("Linux").unwrap();
+        let save_dir = CString::new(tmp_recv.path().to_str().unwrap()).unwrap();
+
+        // 1. max_receive_bytes = 64 KiB rejects 512 KiB, then accepts 7-byte file.
+        let cap_recv = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                r_name.as_ptr(),
+                r_model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                1,
+                64 << 10,
+                2,
+                4,
+            )
+        };
+        assert!(!cap_recv.is_null());
+        let cap_port = airdrop_receiver_port(cap_recv);
+        let s_name = CString::new("LimitTx").unwrap();
+        let big_paths =
+            CString::new(serde_json::to_string(&vec![big_file.to_str().unwrap()]).unwrap())
+                .unwrap();
+        let too_big = take_json(unsafe {
+            airdrop_send_files(
+                bind.as_ptr(),
+                0,
+                cap_port,
+                RECEIVER_FLAGS | SUPPORTS_DVZIP,
+                s_name.as_ptr(),
+                big_paths.as_ptr(),
+            )
+        });
+        assert_ne!(too_big["status"], "delivered");
+        assert!(!tmp_recv.path().join("dvzip_stream.bin").exists());
+
+        // max_receive_entries = 2 rejects 3 files.
+        let mut three_paths = Vec::new();
+        for i in 0..3 {
+            let p = tmp_send.path().join(format!("e{i}.txt"));
+            std::fs::write(&p, b"x").unwrap();
+            three_paths.push(p.to_string_lossy().into_owned());
+        }
+        let three_c = CString::new(serde_json::to_string(&three_paths).unwrap()).unwrap();
+        let too_many = take_json(unsafe {
+            airdrop_send_files(
+                bind.as_ptr(),
+                0,
+                cap_port,
+                RECEIVER_FLAGS,
+                s_name.as_ptr(),
+                three_c.as_ptr(),
+            )
+        });
+        assert_ne!(too_many["status"], "delivered");
+
+        // Subsequent small transfer still succeeds!
+        let small_c =
+            CString::new(serde_json::to_string(&vec![small_file.to_str().unwrap()]).unwrap())
+                .unwrap();
+        let small_res = take_json(unsafe {
+            airdrop_send_files(
+                bind.as_ptr(),
+                0,
+                cap_port,
+                RECEIVER_FLAGS,
+                s_name.as_ptr(),
+                small_c.as_ptr(),
+            )
+        });
+        assert_eq!(small_res["status"], "delivered");
+        assert_eq!(
+            std::fs::read(tmp_recv.path().join("tiny.txt")).unwrap(),
+            b"tiny-ok"
+        );
+        airdrop_receiver_stop(cap_recv);
+
+        // 2. Full DVZip (0x489) 512 KiB upload succeeds byte-identically when allowed.
+        let dv_recv_dir = tempfile::tempdir().unwrap();
+        let dv_save = CString::new(dv_recv_dir.path().to_str().unwrap()).unwrap();
+        let dv_recv = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                r_name.as_ptr(),
+                r_model.as_ptr(),
+                dv_save.as_ptr(),
+                0,
+                1,
+                4 << 20,
+                32,
+                4,
+            )
+        };
+        assert!(!dv_recv.is_null());
+        let dv_port = airdrop_receiver_port(dv_recv);
+        let dv_res = take_json(unsafe {
+            airdrop_send_files(
+                bind.as_ptr(),
+                0,
+                dv_port,
+                RECEIVER_FLAGS | SUPPORTS_DVZIP,
+                s_name.as_ptr(),
+                big_paths.as_ptr(),
+            )
+        });
+        assert_eq!(dv_res["status"], "delivered");
+        assert_eq!(
+            std::fs::read(dv_recv_dir.path().join("dvzip_stream.bin")).unwrap(),
+            big_bytes
+        );
+        airdrop_receiver_stop(dv_recv);
+    }
+
+    #[test]
+    fn mid_ask_cancellation_emits_withdrawn_and_ask_timeout_auto_declines() {
+        let tmp_recv = tempfile::tempdir().unwrap();
+        let tmp_send = tempfile::tempdir().unwrap();
+        let file_path = tmp_send.path().join("hold.txt");
+        std::fs::write(&file_path, b"hold-for-ask").unwrap();
+
+        let bind = CString::new("::1").unwrap();
+        let r_name = CString::new("PromptRx").unwrap();
+        let r_model = CString::new("Linux").unwrap();
+        let save_dir = CString::new(tmp_recv.path().to_str().unwrap()).unwrap();
+
+        let recv = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                r_name.as_ptr(),
+                r_model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                0,
+                1 << 20,
+                16,
+                4,
+            )
+        };
+        assert!(!recv.is_null());
+        let port = airdrop_receiver_port(recv);
+        let s_name = CString::new("CancelPromptTx").unwrap();
+        let paths_json =
+            CString::new(serde_json::to_string(&vec![file_path.to_str().unwrap()]).unwrap())
+                .unwrap();
+
+        // 1. Mid-/Ask cancel emits `withdrawn`.
+        let handle = unsafe {
+            airdrop_send_files_start(
+                bind.as_ptr(),
+                0,
+                port,
+                RECEIVER_FLAGS,
+                s_name.as_ptr(),
+                paths_json.as_ptr(),
+            )
+        };
+        let mut saw_req = false;
+        for _ in 0..100 {
+            let evs = take_json(airdrop_receiver_poll_events(recv));
+            if evs
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "request")
+            {
+                saw_req = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_req);
+        assert_eq!(airdrop_send_cancel(handle), 0);
+        let polled = take_json(airdrop_send_poll(handle));
+        assert_eq!(polled["status"], "cancelled");
+        unsafe { airdrop_send_free(handle) };
+
+        let mut saw_withdrawn = false;
+        for _ in 0..50 {
+            let evs = take_json(airdrop_receiver_poll_events(recv));
+            if evs
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "withdrawn")
+            {
+                saw_withdrawn = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_withdrawn);
+        assert!(!tmp_recv.path().join("hold.txt").exists());
+
+        // 2. Unresponded /Ask hits owly-airdrop's 15s ASK-2 prompt timeout cleanly.
+        let timeout_handle = unsafe {
+            airdrop_send_files_start(
+                bind.as_ptr(),
+                0,
+                port,
+                RECEIVER_FLAGS,
+                s_name.as_ptr(),
+                paths_json.as_ptr(),
+            )
+        };
+        let mut timed_out_result = serde_json::Value::Null;
+        for _ in 0..200 {
+            let p = take_json(airdrop_send_poll(timeout_handle));
+            if p["done"] == true {
+                timed_out_result = p;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        unsafe { airdrop_send_free(timeout_handle) };
+        assert_eq!(timed_out_result["done"], true);
+        assert_ne!(timed_out_result["status"], "delivered");
+        assert!(!tmp_recv.path().join("hold.txt").exists());
 
         airdrop_receiver_stop(recv);
     }

@@ -241,3 +241,6 @@ external void airdropStringFree(Pointer<Utf8> ptr);
 
 @Native<Void Function(Pointer<Uint8>, Uint32)>(symbol: 'airdrop_bytes_free')
 external void airdropBytesFree(Pointer<Uint8> ptr, int len);
+
+@Native<Pointer<Utf8> Function(Int32)>(symbol: 'airdrop_probe_capabilities')
+external Pointer<Utf8> airdropProbeCapabilities(int deepProbe);
