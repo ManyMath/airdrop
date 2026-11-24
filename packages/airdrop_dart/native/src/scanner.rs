@@ -88,8 +88,79 @@ pub struct Scanner {
     scan_task: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[cfg(target_os = "ios")]
+mod ios_tcc_guard {
+    use std::ffi::{c_char, c_void, CString};
+
+    type CFBundleRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFTypeID = usize;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFBundleGetMainBundle() -> CFBundleRef;
+        fn CFBundleGetIdentifier(bundle: CFBundleRef) -> CFStringRef;
+        fn CFBundleGetValueForInfoDictionaryKey(bundle: CFBundleRef, key: CFStringRef)
+            -> CFTypeRef;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: CFStringEncoding,
+        ) -> CFStringRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    struct CfRefGuard(CFTypeRef);
+
+    impl Drop for CfRefGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    /// Ensures iOS app bundles declare a top-level `NSBluetoothAlwaysUsageDescription`
+    /// before CoreBluetooth initializes `CBCentralManager` and aborts via TCC (`SIGABRT`).
+    pub(super) fn ensure_ios_bluetooth_info_plist() -> Result<(), String> {
+        let bundle = unsafe { CFBundleGetMainBundle() };
+        if bundle.is_null() || unsafe { CFBundleGetIdentifier(bundle) }.is_null() {
+            return Ok(());
+        }
+        let c_key = CString::new("NSBluetoothAlwaysUsageDescription").expect("static key");
+        let key_cf = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c_key.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        if key_cf.is_null() {
+            return Err("failed to allocate CFString for NSBluetoothAlwaysUsageDescription".into());
+        }
+        let _key_guard = CfRefGuard(key_cf);
+        let val = unsafe { CFBundleGetValueForInfoDictionaryKey(bundle, key_cf) };
+        let valid = !val.is_null()
+            && unsafe { CFGetTypeID(val) == CFStringGetTypeID() && CFStringGetLength(val) > 0 };
+        if !valid {
+            return Err(
+                "iOS Info.plist is missing top-level NSBluetoothAlwaysUsageDescription; \
+                 CoreBluetooth aborts the process without it"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Scanner {
     pub fn new() -> Result<Scanner, String> {
+        #[cfg(target_os = "ios")]
+        ios_tcc_guard::ensure_ios_bluetooth_info_plist()?;
         let runtime = shared_rt()?;
         let manager = runtime
             .block_on(Manager::new())

@@ -72,7 +72,10 @@ same-host UI suppression as a wire-protocol failure.
   additionally requires the explicit [Android host setup](android/README.md).
 - Apple: Xcode. Host apps using Bluetooth or AWDL/Bonjour on macOS, iOS, and iPadOS must declare
   `NSBluetoothAlwaysUsageDescription`, `NSLocalNetworkUsageDescription`, and
-  `NSBonjourServices` containing `_airdrop._tcp` in `Info.plist`; sandboxed macOS apps also need the
+  `NSBonjourServices` containing `_airdrop._tcp` in the **root `<dict>`** of `Info.plist` (not nested inside
+  `UIApplicationSceneManifest`, or iOS TCC blocks Bonjour P2P and CoreBluetooth aborts with `SIGABRT`;
+  `Scanner::new()` also rejects missing top-level `NSBluetoothAlwaysUsageDescription` before initializing
+  `CBCentralManager`); sandboxed macOS apps also need the
   Bluetooth and outgoing/incoming network entitlements appropriate to their use. Note that Apple restricts access to the native `com.apple.developer.networking.awdl` / Apple-private AirDrop sheets to Apple entitlements, so unentitled iOS apps can use BLE Continuity, Bonjour P2P (`SO_RECV_ANYIF`), and AirDrop TLS where the kernel permits, with route sysctl gracefully returning empty when sandboxed.
 
 ## Building
