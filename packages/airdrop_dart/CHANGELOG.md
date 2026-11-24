@@ -1,67 +1,69 @@
 # Changelog
 
-## 0.2.2
-
-- Default receivers to interactive consent and bound uploads to 1 GiB, 1,024
-  entries, and eight connections unless callers explicitly choose other limits.
-- Harden backend/send/receiver lifecycles, validate FFI integer ranges, terminate
-  disposed progress streams, and release receiver sockets promptly on stop.
-- Bound BLE and mDNS discovery state and reject malformed AirDrop BLE layouts.
-- Remove the stale unscoped native-library fallback; prebuilt assets must now be
-  explicitly configured or target-scoped.
-- Add Android JNI initialization entry points and host-integration guidance.
-- Upgrade the Rust cryptography and async dependency graph to clear published
-  `crypto-bigint` and Tokio security advisories, with a narrow `p256` API shim
-  for the current `owly-airdrop` release.
-- Add a bounded native host-to-host integration helper for real IPv6 transfer
-  testing between Linux, macOS, and Windows machines.
-- Add a bounded AWDL receiver command for physical-device interoperability
-  testing.
-- Discover native macOS `awdl0` peer routes and repeatedly probe reachable
-  receivers' `/Discover` endpoint on port 8770 when they do not publish
-  resolvable `_airdrop._tcp`, matching current Owly's DISC-5 fallback.
-- Correct the iOS 27.2.1 test interpretation: Network.framework application-
-  service logs do not establish a replacement wire protocol; current AirDrop
-  still uses AWDL, Bonjour discovery, and the AirDrop HTTPS endpoints.
-- Use Owly's repeated mDNS burst schedule for Linux `awdl*` receiver
-  registration instead of Avahi's ordinary LAN announcements. A physical
-  iPhone 16 Pro on iOS 27.2.1 discovered `DartIntegrationReceiver`, completed
-  `/Discover`, `/Ask`, and `/Upload`, and delivered a hash-verified JPEG over
-  an MT7612U-backed `awdl0` interface after this change.
-
-## 0.2.1
-
-- **Linux Avahi D-Bus mDNS (`native/src/avahi_linux.rs`):** Registers and browses `_airdrop._tcp` via `org.freedesktop.Avahi` over system D-Bus on Linux, eliminating `:5353` socket contention when `avahi-daemon` is active (falls back to `owly-airdrop` mDNS if Avahi is absent).
-- **macOS Bonjour P2P/AWDL registration (`native/src/bonjour_macos.rs`):** Adds `DNSServiceRegister` on the DNS-SD P2P pseudo-interface with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL` for `AirdropReceiver.start(..., registerMdns: true)` on macOS.
-- **Prebuilt native library override (`hook/build.dart`):** Honors `hooks.user_defines.airdrop_dart.prebuilt_lib` and `.dart_tool/prebuilt/<os>_<arch>/` to bundle an existing `libairdrop_cli` shared library without invoking `rustup` or requiring `gcc`/`libdbus-1-dev` (tested on Asahi Linux Fedora Remix ARM64 16 KiB pages). Environment variables are not used because Dart strips them from its semi-hermetic hook environment.
-- **Web Bluetooth backend (`WebBleBackend`):** Salvaged from `feat/awdl` (`spikes/web_ble`), wired via `package:web` + `dart:js_interop` using passive `navigator.bluetooth.requestLEScan()` on Chrome behind `#enable-experimental-web-platform-features`, falling back automatically to `SilentBackend` otherwise.
-
-## 0.2.0
-
-- **BLE wake advertising (`AirdropTransfer.startBleWakeAdvert`):**
-  - Linux: native `org.bluez.LEAdvertisingManager1` / `LEAdvertisement1` over system D-Bus (`dbus-tokio`), advertising connectable peripheral `0x004C` (`0x05` v3) at 100 ms intervals (`BLE-5`).
-  - Windows: native WinRT `BluetoothLEAdvertisementPublisher` broadcasting Apple `0x004C` wake beacons (`ADV_NONCONN_IND`).
-- **Rootless macOS Bonjour P2P/AWDL discovery (`AirdropTransfer.browseP2p`):**
-  - Zero-crate `libSystem` FFI bindings for `DNSServiceBrowse`/`Resolve`/`GetAddrInfo` with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL`, waking `awdl0` without root privileges on macOS, and browsing `awdl0` on Linux.
-- **Full interactive `ASK-3`, URL sharing (`ASK-4`), streaming progress & cancel:**
-  - `AirdropReceiver.start(..., autoAccept: false)`, `accept(id)`, `decline(id)`, `eventsStream()`, and rich `AirdropAskFile` metadata.
-  - `AirdropTransfer.sendUrls(...)`.
-  - `AirdropTransfer.startSendFiles(...)` returning cancellable `AirdropSendTask` with live `poll()` / `progressStream()` and `result`.
-  - Added `AirdropTransfer.interfaceLinkLocalIpv6` (`getifaddrs` on Unix) and Windows `if_nametoindex` in `interfaceScopeId`.
-- **Rust runtime & scanner upgrades:**
-  - Shared process-wide Tokio runtime, CSPRNG `getrandom` service IDs, and event-driven `btleplug` `central.events()` updates.
-- **Expanded pure-Dart Continuity TLV suite with correctly decoded Nearby Info status/data flags:**
-  - Added `NearbyInfoPayload` (`0x10`), `ProximityPairingPayload` (`0x07`), `NearbyActionPayload` (`0x0F`), `IBeaconPayload` (`0x02`), expanded `ContinuityType`, `BleDevice` getters (`continuityMessages`, `airdropPayload`, `nearbyInfo`), SHA-256 `computeContactHash`/`computeEmailHash`/`computePhoneHash`, `AirdropPayload` match helpers (`isAnonymous`, `matchesEmail`, `matchesPhone`), and pure-Dart `encodeBleAdvertV3` (also usable on Web).
-
-## 0.1.0
-
-- Rebased the native crate (`native/`) onto MIT [`owly-airdrop`](https://crates.io/crates/owly-airdrop) + `btleplug`:
-  - Added `AirdropTransfer` (`interfaceScopeId`, `browseMdns`, `discoverPeer`, `sendFiles`, `buildBleAdvertV3`) and `AirdropReceiver` (`start`, `pollEvents`, `stop`) backed by `owly-airdrop`'s `tokio` + `rustls` + `mdns` driver.
-  - Updated `AirdropPayload` to parse both legacy v1 (`0x01`) and modern Apple v3 (`0x03`, `0x40` + 3-byte rotating tag) Continuity `0x05` records, plus `normalizeEmail` and `normalizePhone`.
-  - Fixed scanner re-entrancy (`startScan`/`stopScan` lifecycle), poison-safe locking, panic-guarded FFI, and non-destructive `getDevices()` snapshots.
-- Replaced `airdrop_flutter` + cargokit with Dart build hooks (`hook/build.dart`, `@Native`, `native_toolchain_rust`); Flutter apps depend on `airdrop_dart` directly.
-
 ## 0.0.1
 
-- Initial release: BLE scanning and AirDrop discovery with a pluggable backend
-  registry.
+The first release of `airdrop_dart` brings Apple Continuity discovery and
+AirDrop transfer into one Dart and Flutter package. Its public API stays pure
+Dart; native Bluetooth, peer-to-peer discovery, TLS, and HTTP support are
+compiled and bundled automatically by Dart build hooks.
+
+### Package at a glance
+
+| Area | Included |
+|---|---|
+| Nearby discovery | Event-driven BLE scanning with pluggable native, Web Bluetooth, and silent fallback backends. |
+| Continuity data | Safe TLV decoding for AirDrop, Nearby Info, Proximity Pairing, Nearby Action, iBeacon, and other known Apple message types. |
+| Contact matching | Email and phone normalization, truncated SHA-256 contact hashes, legacy AirDrop v1 parsing, modern v3 parsing, and a pure-Dart v3 advertisement encoder. |
+| Peer discovery | `_airdrop._tcp` browsing, IPv6 scope and link-local helpers, rootless macOS Bonjour P2P/AWDL discovery, and direct probing of AWDL peers that do not publish resolvable DNS-SD. |
+| Sending | Files and URLs through AirDrop's `/Discover`, `/Ask`, and `/Upload` flow, with delivery results, live byte progress, cancellation, and one-shot or streaming APIs. |
+| Receiving | TLS receiver and optional mDNS advertisement, structured incoming-request metadata, event streams, explicit accept/decline controls, and saved-file or URL results. |
+
+### Platform support
+
+- **macOS:** CoreBluetooth scanning plus native Bonjour P2P/AWDL browsing and
+  registration. The package can activate `awdl0` without root privileges and
+  fall back to route-table discovery when an Apple peer is present without a
+  resolvable service record.
+- **Linux:** BlueZ scanning and connectable AirDrop wake advertisements,
+  Avahi-compatible LAN discovery, and Owly-backed AWDL discovery and receiver
+  announcements. AWDL receivers use Apple's repeated mDNS burst cadence rather
+  than ordinary LAN announcements.
+- **Windows:** WinRT scanning and AirDrop wake advertisements, interface-scope
+  resolution, and the native transfer API. WinRT wake advertisements are
+  non-connectable as required by the platform API.
+- **Android and Apple native targets:** Native transfer support is built into
+  the package. Android BLE scanning exposes the required JNI bridge; host apps
+  must complete the documented platform setup. Apple hosts must provide the
+  appropriate Bluetooth usage descriptions and entitlements.
+- **Web:** Pure-Dart Continuity parsing is always available. Supported Chromium
+  browsers can opt into passive Web Bluetooth scanning; native AirDrop network
+  operations report that they are unsupported instead of failing implicitly.
+
+### Safe by default
+
+Receivers require interactive consent unless callers deliberately enable
+automatic acceptance. Uploads default to a 1 GiB extracted-size limit, 1,024
+archive entries, and eight concurrent connections. Public FFI inputs are range
+checked; malformed advertisements are rejected; BLE and mDNS caches are
+bounded; and stopping a scan, send, progress stream, or receiver releases its
+native resources predictably.
+
+The native runtime uses `owly-airdrop`, `btleplug`, Rustls, and a shared Tokio
+runtime. Cryptography and asynchronous dependencies include the available
+security updates for this release. Native libraries may be built from source or
+supplied explicitly as target-scoped prebuilt assets; the package never falls
+back to an ambiguous unscoped binary.
+
+### Interoperability
+
+The release includes loopback coverage and bounded host-to-host tooling for
+Linux, macOS, and Windows. Physical-device testing also verified a complete
+iPhone-to-Linux transfer over an Owly-provided `awdl0`: the phone discovered
+the Dart receiver and completed `/Discover`, `/Ask`, and `/Upload`, delivering
+a hash-verified JPEG.
+
+One Apple-platform boundary remains: public macOS CoreBluetooth APIs strip the
+custom Apple manufacturer data needed to wake an idle iPhone. Bonjour and
+direct AWDL discovery can find an already-awake peer, but a standalone Dart
+process cannot supply that private wake behavior. This is a wake-advertisement
+limitation, not a different AirDrop wire protocol.
