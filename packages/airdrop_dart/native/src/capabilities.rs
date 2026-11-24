@@ -71,7 +71,7 @@ fn layer(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", test))]
 pub(crate) fn classify_usb_id(
     vid: &str,
     pid: &str,
@@ -84,6 +84,48 @@ pub(crate) fn classify_usb_id(
         ("0e8d", "7612") => Some(UsbDongleInfo {
             vid_pid: "0e8d:7612".to_string(),
             chipset: "MediaTek MT7612U (mt76x2u)".to_string(),
+            supports_5ghz_awdl: true,
+            driver_ready,
+            detail,
+        }),
+        ("0b05", "17eb") => Some(UsbDongleInfo {
+            vid_pid: "0b05:17eb".to_string(),
+            chipset: "ASUS USB-AC55 / MediaTek MT7612U".to_string(),
+            supports_5ghz_awdl: true,
+            driver_ready,
+            detail,
+        }),
+        ("0846", "9053") => Some(UsbDongleInfo {
+            vid_pid: "0846:9053".to_string(),
+            chipset: "Netgear A6210 / MediaTek MT7612U".to_string(),
+            supports_5ghz_awdl: true,
+            driver_ready,
+            detail,
+        }),
+        ("045e", "02e6") => Some(UsbDongleInfo {
+            vid_pid: "045e:02e6".to_string(),
+            chipset: "Microsoft Wireless Adapter / MediaTek MT7612U".to_string(),
+            supports_5ghz_awdl: true,
+            driver_ready,
+            detail,
+        }),
+        ("0e8d", "7610") => Some(UsbDongleInfo {
+            vid_pid: "0e8d:7610".to_string(),
+            chipset: "MediaTek MT7610U (5 GHz experimental)".to_string(),
+            supports_5ghz_awdl: true,
+            driver_ready,
+            detail,
+        }),
+        ("0bda", "8812") => Some(UsbDongleInfo {
+            vid_pid: "0bda:8812".to_string(),
+            chipset: "Realtek RTL8812AU".to_string(),
+            supports_5ghz_awdl: true,
+            driver_ready,
+            detail,
+        }),
+        ("0bda", "b812") => Some(UsbDongleInfo {
+            vid_pid: "0bda:b812".to_string(),
+            chipset: "Realtek RTL8812BU / RTL8822BU".to_string(),
             supports_5ghz_awdl: true,
             driver_ready,
             detail,
@@ -624,93 +666,494 @@ fn ios_report() -> CapabilityReport {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AndroidUsbDeviceSnapshot {
+    vendor_id_hex: String,
+    product_id_hex: String,
+    has_permission: bool,
+    product_name: Option<String>,
+    device_class: i32,
+    interface_count: i32,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AndroidPlatformSnapshot {
+    sdk_int: u32,
+    manufacturer: String,
+    brand: String,
+    model: String,
+    device: String,
+    board: String,
+    hardware: String,
+    soc_model: String,
+    bridge_initialized: bool,
+    btleplug_scanner_initialized: bool,
+    ble_scanner_ready: bool,
+    bluetooth_present: bool,
+    bluetooth_enabled: bool,
+    multiple_advertisement_supported: bool,
+    #[serde(rename = "le2MPhySupported")]
+    le_2m_phy_supported: bool,
+    le_extended_advertising_supported: bool,
+    ble_scan_permission_granted: bool,
+    ble_advertise_permission_granted: bool,
+    wifi_direct_supported: bool,
+    wifi_aware_supported: bool,
+    usb_host_supported: bool,
+    quick_share_present: bool,
+    quick_share_version_name: Option<String>,
+    usb_devices: Vec<AndroidUsbDeviceSnapshot>,
+}
+
 #[cfg(target_os = "android")]
-fn android_report() -> CapabilityReport {
+static ANDROID_PLATFORM_STATE_JSON: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+/// Receives the JSON platform/radio snapshot pushed from Kotlin `AirdropAndroidBridge`.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_manymath_airdrop_AirdropAndroidBridge_nativeSetPlatformState(
+    env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    json: jni::objects::JString,
+) {
+    if json.is_null() {
+        return;
+    }
+    match env.get_string(json) {
+        Ok(s) => {
+            let text = String::from(s);
+            let mut slot = ANDROID_PLATFORM_STATE_JSON
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(text);
+        }
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn read_sys_prop(name: &str) -> Option<String> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let mut buf = [0u8; 92];
+    let len = unsafe { libc::__system_property_get(c_name.as_ptr(), buf.as_mut_ptr().cast()) };
+    if len <= 0 {
+        return None;
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let text = std::str::from_utf8(slice).ok()?.trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+#[cfg(target_os = "android")]
+fn probe_android_net_ifaces() -> (Vec<String>, bool, bool) {
+    let mut active = Vec::new();
+    let mut has_awdl = false;
+    let mut has_aware = false;
+    for name in ["awdl0", "aware_data0", "p2p0", "wlan0"] {
+        let Ok(c_name) = std::ffi::CString::new(name) else {
+            continue;
+        };
+        let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if idx != 0 {
+            if name == "awdl0" {
+                has_awdl = true;
+            } else if name == "aware_data0" {
+                has_aware = true;
+            }
+            active.push(format!("{name}({idx})"));
+        }
+    }
+    (active, has_awdl, has_aware)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn build_android_report(
+    snap: Option<&AndroidPlatformSnapshot>,
+    sys_props: &BTreeMap<String, String>,
+    net_ifaces: &[String],
+    has_awdl_iface: bool,
+    has_aware_iface: bool,
+) -> CapabilityReport {
+    let mut details = sys_props.clone();
+    if !net_ifaces.is_empty() {
+        details.insert("netInterfaces".to_string(), net_ifaces.join(","));
+    }
+
+    let mut usb_dongles = Vec::new();
+    if let Some(s) = snap {
+        details.insert("sdkInt".to_string(), s.sdk_int.to_string());
+        if !s.manufacturer.is_empty() {
+            details.insert("manufacturer".to_string(), s.manufacturer.clone());
+        }
+        if !s.brand.is_empty() {
+            details.insert("brand".to_string(), s.brand.clone());
+        }
+        if !s.model.is_empty() {
+            details.insert("model".to_string(), s.model.clone());
+        }
+        if !s.device.is_empty() {
+            details.insert("device".to_string(), s.device.clone());
+        }
+        if !s.board.is_empty() {
+            details.insert("board".to_string(), s.board.clone());
+        }
+        if !s.hardware.is_empty() {
+            details.insert("hardware".to_string(), s.hardware.clone());
+        }
+        if !s.soc_model.is_empty() {
+            details.insert("socModel".to_string(), s.soc_model.clone());
+        }
+        details.insert(
+            "bridgeInitialized".to_string(),
+            s.bridge_initialized.to_string(),
+        );
+        details.insert(
+            "btleplugScannerInitialized".to_string(),
+            s.btleplug_scanner_initialized.to_string(),
+        );
+        details.insert("bleScannerReady".to_string(), s.ble_scanner_ready.to_string());
+        details.insert(
+            "bluetoothEnabled".to_string(),
+            s.bluetooth_enabled.to_string(),
+        );
+        details.insert(
+            "multipleAdvertisementSupported".to_string(),
+            s.multiple_advertisement_supported.to_string(),
+        );
+        details.insert(
+            "le2MPhySupported".to_string(),
+            s.le_2m_phy_supported.to_string(),
+        );
+        details.insert(
+            "leExtendedAdvertisingSupported".to_string(),
+            s.le_extended_advertising_supported.to_string(),
+        );
+        details.insert(
+            "wifiDirectSupported".to_string(),
+            s.wifi_direct_supported.to_string(),
+        );
+        details.insert(
+            "wifiAwareSupported".to_string(),
+            s.wifi_aware_supported.to_string(),
+        );
+        details.insert(
+            "usbHostSupported".to_string(),
+            s.usb_host_supported.to_string(),
+        );
+        details.insert(
+            "quickSharePresent".to_string(),
+            s.quick_share_present.to_string(),
+        );
+        if let Some(ref ver) = s.quick_share_version_name {
+            details.insert("quickShareVersion".to_string(), ver.clone());
+        }
+
+        for usb in &s.usb_devices {
+            let label = usb.product_name.as_deref().unwrap_or("USB device");
+            let detail = if usb.has_permission {
+                format!(
+                    "{label} (class={}, ifaces={}, Android UsbManager permission granted)",
+                    usb.device_class, usb.interface_count
+                )
+            } else {
+                format!(
+                    "{label} (class={}, ifaces={}, call AirdropAndroidBridge.requestUsbPermission)",
+                    usb.device_class, usb.interface_count
+                )
+            };
+            if let Some(info) = classify_usb_id(
+                &usb.vendor_id_hex,
+                &usb.product_id_hex,
+                detail,
+                usb.has_permission,
+            ) {
+                usb_dongles.push(info);
+            }
+        }
+        usb_dongles.sort_by(|a, b| a.vid_pid.cmp(&b.vid_pid));
+        details.insert("usbDongleCount".to_string(), usb_dongles.len().to_string());
+    } else {
+        details.insert("bridgeInitialized".to_string(), "false".to_string());
+    }
+
+    let ble_disc = match snap {
+        Some(s) if s.bridge_initialized && s.ble_scanner_ready => (
+            CapabilityAvailability::Available,
+            "AirdropAndroidBridge BluetoothLeScanner ready for Continuity 0x004C low-latency scan (no external droidplug dependency)".to_string(),
+        ),
+        Some(s) if s.bridge_initialized && !s.bluetooth_present => (
+            CapabilityAvailability::Unsupported,
+            "Android Bluetooth adapter is absent on this device".to_string(),
+        ),
+        Some(s) if s.bridge_initialized && !s.ble_scan_permission_granted => (
+            CapabilityAvailability::RequiresConfiguration,
+            "Grant BLUETOOTH_SCAN runtime permission (or location permission on API <= 30) to start BLE Continuity scan".to_string(),
+        ),
+        Some(s) if s.bridge_initialized && !s.bluetooth_enabled => (
+            CapabilityAvailability::RequiresConfiguration,
+            "Bluetooth adapter is disabled; enable Bluetooth to scan Apple Continuity beacons".to_string(),
+        ),
+        _ => (
+            CapabilityAvailability::RequiresConfiguration,
+            "Call AirdropAndroidBridge.init(applicationContext) and grant BLUETOOTH_SCAN permission".to_string(),
+        ),
+    };
+
+    let ble_wake = match snap {
+        Some(s)
+            if s.bridge_initialized
+                && s.bluetooth_enabled
+                && s.ble_advertise_permission_granted
+                && s.multiple_advertisement_supported =>
+        {
+            (
+                CapabilityAvailability::Available,
+                "AirdropAndroidBridge BluetoothLeAdvertiser emitting connectable AirDrop v3 (0x004C, 0x05)".to_string(),
+            )
+        }
+        Some(s) if s.bridge_initialized && !s.bluetooth_present => (
+            CapabilityAvailability::Unsupported,
+            "Android Bluetooth adapter is absent on this device".to_string(),
+        ),
+        Some(s) if s.bridge_initialized && !s.ble_advertise_permission_granted => (
+            CapabilityAvailability::RequiresConfiguration,
+            "Grant BLUETOOTH_CONNECT and BLUETOOTH_ADVERTISE runtime permissions for AirDrop BLE wake".to_string(),
+        ),
+        Some(s) if s.bridge_initialized && !s.bluetooth_enabled => (
+            CapabilityAvailability::RequiresConfiguration,
+            "Bluetooth adapter is disabled; enable Bluetooth for AirDrop v3 BLE wake".to_string(),
+        ),
+        Some(s) if s.bridge_initialized && !s.multiple_advertisement_supported => (
+            CapabilityAvailability::Unsupported,
+            "Bluetooth controller reports isMultipleAdvertisementSupported=false".to_string(),
+        ),
+        _ => (
+            CapabilityAvailability::RequiresConfiguration,
+            "Call AirdropAndroidBridge.init(applicationContext) and grant BLUETOOTH_CONNECT + BLUETOOTH_ADVERTISE".to_string(),
+        ),
+    };
+
+    let has_5ghz_usb = usb_dongles.iter().any(|d| d.supports_5ghz_awdl);
+    let has_5ghz_usb_ready = usb_dongles
+        .iter()
+        .any(|d| d.supports_5ghz_awdl && d.driver_ready);
+    let wifi_aware = snap.is_some_and(|s| s.wifi_aware_supported) || has_aware_iface;
+    let quick_share = snap.is_some_and(|s| s.quick_share_present);
+    let soc_desc = snap
+        .and_then(|s| (!s.soc_model.is_empty()).then_some(s.soc_model.as_str()))
+        .or_else(|| details.get("socModel").map(String::as_str))
+        .unwrap_or("unknown");
+
+    let (awdl_obs_avail, awdl_obs_reason, awdl_obs_next) = if has_awdl_iface {
+        (
+            CapabilityAvailability::Available,
+            "awdl0 network interface present".to_string(),
+            "Run browseP2p and AirDrop HTTPS exchange over awdl0".to_string(),
+        )
+    } else if has_5ghz_usb_ready {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            "5 GHz USB OTG radio attached with UsbManager permission granted; open fd via openUsbDeviceFd for owly-userspace".to_string(),
+            "Bind UsbRadioHandle::open_from_fd with owly-userspace once MT7612U RF init lands".to_string(),
+        )
+    } else if has_5ghz_usb {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            "5 GHz USB OTG radio attached without Android UsbManager permission".to_string(),
+            "Call AirdropAndroidBridge.requestUsbPermission(vid, pid) to obtain UsbDeviceConnection fd".to_string(),
+        )
+    } else {
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            format!(
+                "Stock Android SELinux blocks nl80211 monitor on internal Wi-Fi (soc={soc_desc}, wifiAware={wifi_aware}); attach 5 GHz USB OTG radio"
+            ),
+            "Attach USB OTG MT7612U (0e8d:7612) and enumerate via UsbManager".to_string(),
+        )
+    };
+
+    let (awdl_part_avail, awdl_part_reason, awdl_part_next) = if has_awdl_iface {
+        (
+            CapabilityAvailability::Available,
+            "awdl0 link interface active on Android".to_string(),
+            "Verify fe80::/64 reachability to Apple peer".to_string(),
+        )
+    } else if has_5ghz_usb {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            format!(
+                "External 5 GHz USB OTG radio detected (driver_ready={has_5ghz_usb_ready}); connect owly-userspace smoltcp over detached USB fd"
+            ),
+            "Grant USB permission and attach owly-userspace transport".to_string(),
+        )
+    } else if wifi_aware && quick_share {
+        (
+            CapabilityAvailability::BlockedByOsApi,
+            format!(
+                "Device has Wi-Fi Aware and Quick Share (soc={soc_desc}), but Android public SDK exposes no Apple AWDL interface to apps"
+            ),
+            "Test system Quick Share AirDrop sheet externally or attach USB OTG MT7612U for userspace control".to_string(),
+        )
+    } else {
+        let qs_note = if quick_share {
+            "Google Play Services Quick Share is present for BLE/Wi-Fi Direct Android transfers, but lacks Wi-Fi Aware hardware/Apple AWDL"
+        } else {
+            "Device lacks public Apple AWDL and Wi-Fi Aware hardware"
+        };
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            format!("{qs_note} (soc={soc_desc}); attach 5 GHz USB OTG radio for owly-userspace AWDL"),
+            "Plug MT7612U (0e8d:7612) via USB OTG and call AirdropAndroidBridge.openUsbDeviceFd".to_string(),
+        )
+    };
+
+    let (mdns_avail, mdns_reason) = if has_awdl_iface {
+        (
+            CapabilityAvailability::Available,
+            "owly-airdrop Mdns active over awdl0 IPv6 link-local".to_string(),
+        )
+    } else {
+        (
+            awdl_part_avail,
+            "Depends on active AWDL interface or userspace OTG smoltcp PHY for ff02::fb mDNS"
+                .to_string(),
+        )
+    };
+
     CapabilityReport {
-        platform: std::env::consts::OS,
+        platform: "android",
         architecture: std::env::consts::ARCH,
-        usb_dongles: Vec::new(),
+        usb_dongles,
         layers: vec![
             layer(
                 "bleDiscovery",
-                CapabilityAvailability::RequiresConfiguration,
-                "btleplug / Android BluetoothLeScanner",
-                "Requires AirdropAndroidBridge.initScanner(context) and BLUETOOTH_SCAN runtime permission",
-                "Verify Android BLE Continuity scan on physical handset",
+                ble_disc.0,
+                "AirdropAndroidBridge (BluetoothLeScanner)",
+                ble_disc.1,
+                "Verify live Apple 0x004C Continuity scan against nearby transmitter",
             ),
             layer(
                 "bleWake",
-                CapabilityAvailability::RequiresConfiguration,
+                ble_wake.0,
                 "AirdropAndroidBridge (BluetoothLeAdvertiser)",
-                "Emits connectable AirDrop v3 (0x004C, 0x05) once bridge initialized and permissions granted",
-                "Verify connectable 0x004C 0x05 beacon on BlueZ scanner",
+                ble_wake.1,
+                "Broadcast connectable 0x004C 0x05 AirDrop v3 beacon and verify OTA",
             ),
             layer(
                 "awdlFrameObservation",
-                CapabilityAvailability::RequiresExternalHardware,
-                "Stock kernel SELinux blocks nl80211 monitor",
-                "Unrooted stock Android has no nl80211 monitor/injection; external OTG MT7612U via owly-userspace is required",
-                "Test USB OTG MT7612U enumeration via Android UsbManager -> fd",
+                awdl_obs_avail,
+                "UsbManager OTG fd / owly-userspace",
+                awdl_obs_reason,
+                awdl_obs_next,
             ),
             layer(
                 "awdlParticipation",
-                CapabilityAvailability::RequiresExternalHardware,
-                "Public Android SDK lacks Apple AWDL",
-                "Direct Apple AWDL interop in Quick Share is limited to privileged Pixel 10 firmware; non-Pixel devices need OTG radio",
-                "Validate USB OTG owly-userspace transport or Owly Linux relay",
+                awdl_part_avail,
+                "owly-userspace + UsbDeviceConnection fd",
+                awdl_part_reason,
+                awdl_part_next,
             ),
             layer(
                 "bonjourDiscovery",
-                CapabilityAvailability::RequiresExternalHardware,
+                mdns_avail,
                 "owly-airdrop Mdns (needs AWDL link)",
-                "Depends on an active AWDL interface or userspace smoltcp PHY",
-                "Couple owly-userspace mDNS with USB OTG transport",
+                mdns_reason,
+                "Couple owly-airdrop mDNS with USB OTG transport",
             ),
             layer(
                 "protocolDiscovery",
                 CapabilityAvailability::Available,
                 "owly-airdrop TLS POST /Discover",
-                "Protocol stack compiles for aarch64-linux-android; needs AWDL transport below it",
-                "Exercise over virtual/USB transport",
+                "Protocol stack compiles and supports randomized service ports on aarch64-linux-android",
+                "Exercise over loopback or USB OTG transport",
             ),
             layer(
                 "send",
                 CapabilityAvailability::Available,
                 "owly-airdrop Sender",
-                "Protocol stack supports DVZip (0x489) + Gzip (0x089)",
-                "Test Android NDK build and fixture exchange",
+                "Protocol stack supports randomized ports, DVZip (0x489), and Gzip (0x089)",
+                "Run Android protocol transfer matrix on randomized ports",
             ),
             layer(
                 "receive",
                 CapabilityAvailability::Available,
                 "owly-airdrop Receiver",
-                "Protocol stack compiled in native library",
-                "Test Android receiver staging",
+                "Protocol stack binds IPv6 TLS HTTPS AirDrop receiver on randomized or 8770 port",
+                "Run Android receiver staging and integrity checks",
             ),
             layer(
                 "consentAndDecline",
                 CapabilityAvailability::Available,
                 "owly-airdrop ASK-3",
-                "Programmatic accept/decline consent flow",
-                "Test consent state machine",
+                "Interactive accept/decline consent queue available",
+                "Exercise accept and decline flows",
             ),
             layer(
                 "cancellation",
                 CapabilityAvailability::Available,
                 "AirdropSendTask.cancel()",
-                "Cancels active send task",
-                "Test cancellation",
+                "Cancels active send task cleanly",
+                "Exercise mid-upload cancellation",
             ),
             layer(
                 "payloadIntegrity",
                 CapabilityAvailability::Available,
                 "owly-airdrop CPIO/RelPath sandbox",
-                "Enforces safe path extraction and limits",
-                "Test archive limits",
+                "Enforces safe path extraction, TLS, and transfer resource limits",
+                "Run archive traversal and size-limit checks",
             ),
         ],
-        details: BTreeMap::new(),
+        details,
     }
+}
+
+#[cfg(target_os = "android")]
+fn android_report() -> CapabilityReport {
+    let mut sys_props = BTreeMap::new();
+    for (prop, key) in [
+        ("ro.product.manufacturer", "manufacturer"),
+        ("ro.product.brand", "brand"),
+        ("ro.product.model", "model"),
+        ("ro.product.device", "device"),
+        ("ro.board.platform", "board"),
+        ("ro.hardware", "hardware"),
+        ("ro.soc.model", "socModel"),
+        ("ro.build.version.sdk", "sdkInt"),
+        ("ro.build.version.release", "androidRelease"),
+    ] {
+        if let Some(val) = read_sys_prop(prop) {
+            sys_props.insert(key.to_string(), val);
+        }
+    }
+
+    let (net_ifaces, has_awdl_iface, has_aware_iface) = probe_android_net_ifaces();
+    let raw_json = ANDROID_PLATFORM_STATE_JSON
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let parsed = raw_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<AndroidPlatformSnapshot>(s).ok());
+    build_android_report(
+        parsed.as_ref(),
+        &sys_props,
+        &net_ifaces,
+        has_awdl_iface,
+        has_aware_iface,
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -1060,12 +1503,109 @@ mod tests {
         assert_eq!(mt.vid_pid, "0e8d:7612");
         assert!(mt.supports_5ghz_awdl);
 
+        let asus = classify_usb_id("0b05", "17eb", "asus".into(), false).unwrap();
+        assert_eq!(asus.vid_pid, "0b05:17eb");
+        assert!(asus.supports_5ghz_awdl);
+
+        let rtl = classify_usb_id("0bda", "b812", "rtl".into(), false).unwrap();
+        assert_eq!(rtl.vid_pid, "0bda:b812");
+        assert!(rtl.supports_5ghz_awdl);
+
         let ar = classify_usb_id("0cf3", "9271", "test".into(), false).unwrap();
         assert_eq!(ar.vid_pid, "0cf3:9271");
         assert!(!ar.supports_5ghz_awdl);
         assert!(!ar.driver_ready);
 
         assert!(classify_usb_id("1bdf", "5060", "cam".into(), true).is_none());
+    }
+
+    #[test]
+    fn android_capability_builder_reflects_bridge_ble_quickshare_and_otg() {
+        let empty = build_android_report(None, &BTreeMap::new(), &[], false, false);
+        assert_eq!(empty.platform, "android");
+        assert_eq!(empty.layers.len(), 11);
+        assert_eq!(
+            empty.details.get("bridgeInitialized").map(String::as_str),
+            Some("false")
+        );
+        let ble_disc = empty
+            .layers
+            .iter()
+            .find(|l| l.stage == "bleDiscovery")
+            .unwrap();
+        assert_eq!(ble_disc.availability, CapabilityAvailability::RequiresConfiguration);
+
+        let seeker_json = r#"{
+          "sdkInt": 35,
+          "manufacturer": "Solana Mobile Inc.",
+          "brand": "solanamobile",
+          "model": "Seeker",
+          "device": "seeker",
+          "board": "mt6878",
+          "hardware": "mt6878",
+          "socModel": "MT6878",
+          "bridgeInitialized": true,
+          "btleplugScannerInitialized": false,
+          "bleScannerReady": true,
+          "bluetoothPresent": true,
+          "bluetoothEnabled": true,
+          "multipleAdvertisementSupported": true,
+          "le2MPhySupported": true,
+          "leExtendedAdvertisingSupported": true,
+          "bleScanPermissionGranted": true,
+          "bleAdvertisePermissionGranted": true,
+          "wifiDirectSupported": true,
+          "wifiAwareSupported": false,
+          "usbHostSupported": true,
+          "quickSharePresent": true,
+          "quickShareVersionName": "26.29.32",
+          "usbDevices": [
+            {
+              "vendorIdHex": "0e8d",
+              "productIdHex": "7612",
+              "hasPermission": false,
+              "productName": "MT7612U",
+              "deviceClass": 0,
+              "interfaceCount": 1
+            }
+          ]
+        }"#;
+        let snap: AndroidPlatformSnapshot = serde_json::from_str(seeker_json).unwrap();
+        let report = build_android_report(
+            Some(&snap),
+            &BTreeMap::new(),
+            &["p2p0(39)".to_string(), "wlan0(36)".to_string()],
+            false,
+            false,
+        );
+        assert_eq!(
+            report.layers.iter().find(|l| l.stage == "bleDiscovery").unwrap().availability,
+            CapabilityAvailability::Available
+        );
+        assert_eq!(
+            report.layers.iter().find(|l| l.stage == "bleWake").unwrap().availability,
+            CapabilityAvailability::Available
+        );
+        assert_eq!(
+            report.layers.iter().find(|l| l.stage == "awdlParticipation").unwrap().availability,
+            CapabilityAvailability::RequiresConfiguration
+        );
+        assert_eq!(report.usb_dongles.len(), 1);
+        assert!(report.usb_dongles[0].supports_5ghz_awdl);
+        assert!(!report.usb_dongles[0].driver_ready);
+        assert_eq!(
+            report.details.get("le2MPhySupported").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            report.details.get("quickSharePresent").map(String::as_str),
+            Some("true")
+        );
+
+        let mut permitted_snap = snap;
+        permitted_snap.usb_devices[0].has_permission = true;
+        let permitted = build_android_report(Some(&permitted_snap), &BTreeMap::new(), &[], false, false);
+        assert!(permitted.usb_dongles[0].driver_ready);
     }
 
     #[test]
