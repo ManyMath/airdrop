@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use owly_airdrop::driver::mdns::{Mdns, Registration};
-use owly_airdrop::driver::receiver::{
-    Options as ReceiverOptions, Receiver, ReceiverEvent, Request,
-};
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+use owly_airdrop::driver::receiver::Receiver;
+use owly_airdrop::driver::receiver::{Options as ReceiverOptions, ReceiverEvent, Request};
 use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
 #[cfg(target_os = "linux")]
@@ -245,6 +245,46 @@ fn register_owly_mdns(
     Ok(MdnsRegistration::Owly(reg))
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+async fn discover_target(
+    sender: &Sender,
+    target: SocketAddrV6,
+    timeout: Duration,
+) -> std::io::Result<Option<owly_airdrop::proto::sender::Receiver>> {
+    crate::darwin_awdl::discover_p2p(sender, target, timeout).await
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+async fn discover_target(
+    sender: &Sender,
+    target: SocketAddrV6,
+    _timeout: Duration,
+) -> std::io::Result<Option<owly_airdrop::proto::sender::Receiver>> {
+    sender.discover(target).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+async fn send_target(
+    sender: &Sender,
+    target: SocketAddrV6,
+    payload: &Payload,
+    receiver_flags: u32,
+    events: Option<mpsc::UnboundedSender<SenderEvent>>,
+) -> std::io::Result<Outcome> {
+    crate::darwin_awdl::send_p2p(sender, target, payload, receiver_flags, events).await
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+async fn send_target(
+    sender: &Sender,
+    target: SocketAddrV6,
+    payload: &Payload,
+    receiver_flags: u32,
+    events: Option<mpsc::UnboundedSender<SenderEvent>>,
+) -> std::io::Result<Outcome> {
+    sender.send(target, payload, receiver_flags, events).await
+}
+
 /// Opaque handle to a running AirDrop HTTPS/mDNS receiver backed by `owly-airdrop`.
 pub struct AirdropReceiverHandle {
     runtime: &'static Runtime,
@@ -252,6 +292,8 @@ pub struct AirdropReceiverHandle {
     events: Arc<Mutex<VecDeque<ReceiverEventDto>>>,
     pending_requests: Arc<Mutex<HashMap<u64, Request>>>,
     registration: Option<MdnsRegistration>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    relay_guard: Option<crate::darwin_awdl::RelayGuard>,
     stop_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -283,13 +325,23 @@ impl AirdropReceiverHandle {
         options.max_connections = max_connections as usize;
         let addr = SocketAddrV6::new(bind_ip, port, 0, scope_id);
 
-        let (receiver, mut rx) = runtime
-            .block_on(Receiver::bind(addr, &identity, options))
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let (receiver, mut rx, actual_port, peer_map, relay_guard) = runtime
+            .block_on(crate::darwin_awdl::bind_receiver_p2p(
+                addr, &identity, options,
+            ))
             .map_err(|e| format!("receiver bind {addr}: {e}"))?;
-        let actual_port = receiver
-            .local_addr()
-            .map_err(|e| format!("receiver local_addr: {e}"))?
-            .port();
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let (receiver, mut rx, actual_port) = {
+            let (receiver, rx) = runtime
+                .block_on(Receiver::bind(addr, &identity, options))
+                .map_err(|e| format!("receiver bind {addr}: {e}"))?;
+            let actual_port = receiver
+                .local_addr()
+                .map_err(|e| format!("receiver local_addr: {e}"))?
+                .port();
+            (receiver, rx, actual_port)
+        };
 
         let registration = if register_mdns && scope_id != 0 {
             let instance = next_service_id()?;
@@ -365,6 +417,22 @@ impl AirdropReceiverHandle {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
         let task = runtime.spawn(async move {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let format_peer = |peer: SocketAddrV6| -> String {
+                if peer.ip().is_loopback() {
+                    if let Some(ext) = peer_map
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&peer.port())
+                        .cloned()
+                    {
+                        return ext;
+                    }
+                }
+                peer.to_string()
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let format_peer = |peer: SocketAddrV6| -> String { peer.to_string() };
             let server_task = tokio::spawn(receiver.run());
             loop {
                 tokio::select! {
@@ -375,7 +443,7 @@ impl AirdropReceiverHandle {
                                 ReceiverEvent::Discovered { peer, request } => ReceiverEventDto {
                                     kind: "discovered",
                                     id: None,
-                                    peer: Some(peer.to_string()),
+                                    peer: Some(format_peer(peer)),
                                     sender_name: request.sender_computer_name,
                                     sender_model: request.sender_model_name,
                                     files: None,
@@ -401,7 +469,7 @@ impl AirdropReceiverHandle {
                                         Offer::Urls(u) => (None, Some(u.clone())),
                                     };
                                     let req_id = req.id;
-                                    let peer = req.peer.to_string();
+                                    let peer = format_peer(req.peer);
                                     let sender_name = req.ask.sender_computer_name.clone();
                                     let sender_model = (!req.ask.sender_model_name.is_empty())
                                         .then(|| req.ask.sender_model_name.clone());
@@ -515,6 +583,8 @@ impl AirdropReceiverHandle {
             events,
             pending_requests,
             registration,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            relay_guard,
             stop_tx: Some(stop_tx),
             task: Some(task),
         })
@@ -545,6 +615,10 @@ impl AirdropReceiverHandle {
 
     fn stop(mut self) {
         drop(self.registration.take());
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(guard) = self.relay_guard.take() {
+            guard.shutdown();
+        }
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
@@ -686,11 +760,15 @@ async fn discover_awdl_route_peers(
             let sender = sender.clone();
             async move {
                 let target = SocketAddrV6::new(address, 8770, 0, scope_id);
-                let response =
-                    match tokio::time::timeout(probe_timeout, sender.discover(target)).await {
-                        Ok(Ok(Some(response))) => response,
-                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(None),
-                    };
+                let response = match tokio::time::timeout(
+                    probe_timeout,
+                    discover_target(&sender, target, probe_timeout),
+                )
+                .await
+                {
+                    Ok(Ok(Some(response))) => response,
+                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(None),
+                };
                 Ok::<_, String>(Some((address, response)))
             }
         }))
@@ -741,8 +819,7 @@ fn send_payload_blocking(
     rt.block_on(async move {
         let sender = Sender::new(SenderConfig::new(sender_name, next_service_id()?))
             .map_err(|e| format!("sender init: {e}"))?;
-        let outcome = sender
-            .send(target, &payload, receiver_flags, None)
+        let outcome = send_target(&sender, target, &payload, receiver_flags, None)
             .await
             .map_err(|e| format!("send {target}: {e}"))?;
         Ok(outcome_to_dto(outcome))
@@ -1137,8 +1214,7 @@ pub unsafe extern "C" fn airdrop_discover_peer(
         rt.block_on(async move {
             let sender = Sender::new(SenderConfig::new("airdrop", next_service_id()?))
                 .map_err(|e| format!("sender init: {e}"))?;
-            match sender
-                .discover(target)
+            match discover_target(&sender, target, Duration::from_secs(10))
                 .await
                 .map_err(|e| format!("discover {target}: {e}"))?
             {
@@ -1315,9 +1391,14 @@ pub unsafe extern "C" fn airdrop_send_files_start(
                 }
             });
 
-            let result = match sender
-                .send(target, &Payload::Files(paths), receiver_flags, Some(ev_tx))
-                .await
+            let result = match send_target(
+                &sender,
+                target,
+                &Payload::Files(paths),
+                receiver_flags,
+                Some(ev_tx),
+            )
+            .await
             {
                 Ok(outcome) => outcome_to_dto(outcome),
                 Err(e) => SendResultDto {

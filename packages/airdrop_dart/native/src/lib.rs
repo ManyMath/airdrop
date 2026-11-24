@@ -10,6 +10,8 @@ mod ble_adv;
 #[cfg(target_os = "macos")]
 mod bonjour_macos;
 mod continuity;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod darwin_awdl;
 #[cfg(target_os = "linux")]
 mod owly_linux;
 mod scanner;

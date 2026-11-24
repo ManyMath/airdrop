@@ -14,7 +14,7 @@ const K_DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
 const K_DNS_SERVICE_FLAGS_INCLUDE_P2P: u32 = 0x2_0000;
 const K_DNS_SERVICE_FLAGS_INCLUDE_AWDL: u32 = 0x10_0000;
 const P2P_FLAGS: u32 = K_DNS_SERVICE_FLAGS_INCLUDE_P2P | K_DNS_SERVICE_FLAGS_INCLUDE_AWDL;
-const K_DNS_SERVICE_INTERFACE_INDEX_P2P: u32 = 0xFFFF_FFFD;
+const K_DNS_SERVICE_INTERFACE_INDEX_ANY: u32 = 0;
 const K_DNS_SERVICE_PROTOCOL_IPV6: u32 = 0x02;
 const MAX_BROWSE_SERVICES: usize = 128;
 
@@ -180,11 +180,21 @@ fn encode_txt_flags(flags: u32) -> Vec<u8> {
 
 /// Registers `_airdrop._tcp` with Bonjour P2P + AWDL flags (`kDNSServiceFlagsIncludeP2P | AWDL`).
 pub(crate) fn register_airdrop_p2p(
-    _scope_id: u32,
+    scope_id: u32,
     instance: &str,
     port: u16,
     flags: u32,
 ) -> Result<BonjourRegistration, String> {
+    let iface = if scope_id != 0 {
+        scope_id
+    } else {
+        let awdl = CString::new("awdl0").expect("static interface name");
+        let idx = unsafe { libc::if_nametoindex(awdl.as_ptr()) };
+        if idx == 0 {
+            return Err("awdl0 interface not found for Bonjour registration".to_string());
+        }
+        idx
+    };
     let c_name = CString::new(instance).map_err(|e| format!("invalid Bonjour instance: {e}"))?;
     let c_regtype = CString::new("_airdrop._tcp").expect("static regtype");
     let txt = encode_txt_flags(flags);
@@ -193,7 +203,7 @@ pub(crate) fn register_airdrop_p2p(
         DNSServiceRegister(
             &mut reg_ref,
             P2P_FLAGS,
-            K_DNS_SERVICE_INTERFACE_INDEX_P2P,
+            iface,
             c_name.as_ptr(),
             c_regtype.as_ptr(),
             std::ptr::null(),
@@ -300,6 +310,9 @@ unsafe extern "C" fn on_browse(
     context: *mut c_void,
 ) {
     if error_code != 0 || context.is_null() {
+        return;
+    }
+    if !crate::darwin_awdl::is_p2p_interface(interface_index) {
         return;
     }
     let collector = &*(context as *const Mutex<BrowseCollector>);
@@ -444,7 +457,7 @@ fn browse_blocking(timeout: Duration) -> Result<Vec<P2pPeer>, String> {
         DNSServiceBrowse(
             &mut browse_ref,
             P2P_FLAGS,
-            K_DNS_SERVICE_INTERFACE_INDEX_P2P,
+            K_DNS_SERVICE_INTERFACE_INDEX_ANY,
             regtype.as_ptr(),
             std::ptr::null(),
             on_browse,
