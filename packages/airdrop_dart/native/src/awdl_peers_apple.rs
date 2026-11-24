@@ -1,10 +1,10 @@
-//! Reads native macOS AWDL peers from the IPv6 routing table.
+//! Reads native Apple (`macOS` / `iOS`) AWDL peers from the IPv6 routing table.
 //!
 //! Current Apple receivers can be present on AWDL without publishing an
-//! `_airdrop._tcp` instance that a third-party browser can resolve. macOS adds
-//! those peers as link-layer host routes on `awdl0`; querying the public route
-//! sysctl gives us their link-local IPv6 addresses without spawning `ndp` or
-//! requiring a neighbor-cache entitlement (which is only needed for MACs).
+//! `_airdrop._tcp` instance that a third-party browser can resolve. Darwin adds
+//! those peers as link-layer host routes on `awdl0`; querying the route sysctl
+//! gives us their link-local IPv6 addresses when permitted by the sandbox
+//! without spawning `ndp` or requiring a neighbor-cache entitlement.
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -18,6 +18,29 @@ const RTM_VERSION: u8 = 5;
 const RTF_HOST: libc::c_int = 0x4;
 const RTF_LLINFO: libc::c_int = 0x400;
 const RTAX_DST: libc::c_int = 0;
+
+/// XNU `struct rt_msghdr` (defined cleanly for both macOS and iOS targets since
+/// `libc` omits `rt_msghdr` on iOS).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DarwinRtMsghdr {
+    rtm_msglen: u16,
+    rtm_version: u8,
+    rtm_type: u8,
+    rtm_index: u16,
+    rtm_flags: libc::c_int,
+    rtm_addrs: libc::c_int,
+    rtm_pid: i32,
+    rtm_seq: libc::c_int,
+    rtm_errno: libc::c_int,
+    rtm_use: libc::c_int,
+    rtm_inits: u32,
+    rtm_rmx: [u32; 14],
+}
+
+fn is_permission_denied(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+}
 
 pub(crate) fn list_awdl_peer_addresses(scope_id: u32) -> Result<Vec<Ipv6Addr>, String> {
     let mut mib = [CTL_NET, AF_ROUTE, 0, libc::AF_INET6, NET_RT_DUMP, 0];
@@ -37,10 +60,11 @@ pub(crate) fn list_awdl_peer_addresses(scope_id: u32) -> Result<Vec<Ipv6Addr>, S
             )
         };
         if size_result != 0 {
-            return Err(format!(
-                "route sysctl size: {}",
-                std::io::Error::last_os_error()
-            ));
+            let err = std::io::Error::last_os_error();
+            if is_permission_denied(&err) {
+                return Ok(Vec::new());
+            }
+            return Err(format!("route sysctl size: {err}"));
         }
 
         let mut bytes = vec![0u8; len.saturating_add(1024)];
@@ -59,11 +83,12 @@ pub(crate) fn list_awdl_peer_addresses(scope_id: u32) -> Result<Vec<Ipv6Addr>, S
             bytes.truncate(actual);
             return parse_route_dump(&bytes, scope_id);
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
-            return Err(format!(
-                "route sysctl read: {}",
-                std::io::Error::last_os_error()
-            ));
+        let err = std::io::Error::last_os_error();
+        if is_permission_denied(&err) {
+            return Ok(Vec::new());
+        }
+        if err.raw_os_error() != Some(libc::ENOMEM) {
+            return Err(format!("route sysctl read: {err}"));
         }
     }
 
@@ -71,13 +96,13 @@ pub(crate) fn list_awdl_peer_addresses(scope_id: u32) -> Result<Vec<Ipv6Addr>, S
 }
 
 fn parse_route_dump(bytes: &[u8], scope_id: u32) -> Result<Vec<Ipv6Addr>, String> {
-    let header_len = size_of::<libc::rt_msghdr>();
+    let header_len = size_of::<DarwinRtMsghdr>();
     let mut found = BTreeSet::new();
     let mut offset = 0usize;
 
     while offset + header_len <= bytes.len() {
         let header = unsafe {
-            std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::rt_msghdr>())
+            std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<DarwinRtMsghdr>())
         };
         let message_len = usize::from(header.rtm_msglen);
         if message_len < header_len || offset + message_len > bytes.len() {
@@ -125,22 +150,40 @@ mod tests {
     use super::*;
 
     fn route_message(scope_id: u16, address: [u8; 16], flags: libc::c_int) -> Vec<u8> {
-        let header_len = size_of::<libc::rt_msghdr>();
+        let header_len = size_of::<DarwinRtMsghdr>();
         let message_len = header_len + 28;
         let mut bytes = vec![0u8; message_len];
-        let mut header: libc::rt_msghdr = unsafe { std::mem::zeroed() };
+        let mut header: DarwinRtMsghdr = unsafe { std::mem::zeroed() };
         header.rtm_msglen = message_len as u16;
         header.rtm_version = RTM_VERSION;
         header.rtm_index = scope_id;
         header.rtm_flags = flags;
         header.rtm_addrs = 1 << RTAX_DST;
         unsafe {
-            std::ptr::write_unaligned(bytes.as_mut_ptr().cast::<libc::rt_msghdr>(), header);
+            std::ptr::write_unaligned(bytes.as_mut_ptr().cast::<DarwinRtMsghdr>(), header);
         }
         bytes[header_len] = 28;
         bytes[header_len + 1] = libc::AF_INET6 as u8;
         bytes[header_len + 8..header_len + 24].copy_from_slice(&address);
         bytes
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_rt_msghdr_matches_libc_layout() {
+        assert_eq!(size_of::<DarwinRtMsghdr>(), size_of::<libc::rt_msghdr>());
+        assert_eq!(
+            std::mem::offset_of!(DarwinRtMsghdr, rtm_flags),
+            std::mem::offset_of!(libc::rt_msghdr, rtm_flags)
+        );
+        assert_eq!(
+            std::mem::offset_of!(DarwinRtMsghdr, rtm_addrs),
+            std::mem::offset_of!(libc::rt_msghdr, rtm_addrs)
+        );
+        assert_eq!(
+            std::mem::offset_of!(DarwinRtMsghdr, rtm_rmx),
+            std::mem::offset_of!(libc::rt_msghdr, rtm_rmx)
+        );
     }
 
     #[test]

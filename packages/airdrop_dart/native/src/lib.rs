@@ -4,11 +4,11 @@
 mod android_jni;
 #[cfg(target_os = "linux")]
 mod avahi_linux;
-#[cfg(target_os = "macos")]
-mod awdl_peers_macos;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod awdl_peers_apple;
 mod ble_adv;
-#[cfg(target_os = "macos")]
-mod bonjour_macos;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod bonjour_apple;
 mod continuity;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod darwin_awdl;

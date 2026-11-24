@@ -14,7 +14,7 @@ use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
 #[cfg(target_os = "linux")]
 use owly_airdrop::proto::mdns::Burst;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 use owly_airdrop::proto::mdns::SUPPORTS_DVZIP;
 use owly_airdrop::proto::mdns::{BrowseEvent, Service, RECEIVER_FLAGS};
 use owly_airdrop::proto::messages::Offer;
@@ -217,8 +217,8 @@ enum MdnsRegistration {
     Owly(Registration),
     #[cfg(target_os = "linux")]
     Avahi(crate::avahi_linux::AvahiRegistration),
-    #[cfg(target_os = "macos")]
-    Bonjour(crate::bonjour_macos::BonjourRegistration),
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Bonjour(crate::bonjour_apple::BonjourRegistration),
 }
 
 fn register_owly_mdns(
@@ -375,9 +375,9 @@ impl AirdropReceiverHandle {
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             {
-                match crate::bonjour_macos::register_airdrop_p2p(
+                match crate::bonjour_apple::register_airdrop_p2p(
                     scope_id,
                     &instance,
                     actual_port,
@@ -394,7 +394,7 @@ impl AirdropReceiverHandle {
                     )?),
                 }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
             {
                 Some(register_owly_mdns(
                     runtime,
@@ -723,12 +723,13 @@ async fn browse_scope_async(scope_id: u32, timeout_ms: u32) -> Result<Vec<MdnsPe
 /// Probe native AWDL neighbor routes directly, as current Owly does under
 /// DISC-5. Apple receivers can be awake and reachable without publishing an
 /// `_airdrop._tcp` record that a third-party process can resolve.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 async fn discover_awdl_route_peers(
     timeout: Duration,
-) -> Result<Vec<crate::bonjour_macos::P2pPeer>, String> {
+) -> Result<Vec<crate::bonjour_apple::P2pPeer>, String> {
     use futures_util::{stream, StreamExt};
 
+    ensure_rustls_provider();
     let awdl = CString::new("awdl0").expect("static interface name");
     let scope_id = unsafe { libc::if_nametoindex(awdl.as_ptr()) };
     if scope_id == 0 {
@@ -743,14 +744,14 @@ async fn discover_awdl_route_peers(
             .map_err(|e| format!("sender init: {e}"))?,
     );
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut found: HashMap<Ipv6Addr, crate::bonjour_macos::P2pPeer> = HashMap::new();
+    let mut found: HashMap<Ipv6Addr, crate::bonjour_apple::P2pPeer> = HashMap::new();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
 
-        let addresses = crate::awdl_peers_macos::list_awdl_peer_addresses(scope_id)?
+        let addresses = crate::awdl_peers_apple::list_awdl_peer_addresses(scope_id)?
             .into_iter()
             .filter(|address| !found.contains_key(address))
             .take(128)
@@ -781,7 +782,7 @@ async fn discover_awdl_route_peers(
             let model_name = response.model_name;
             found.insert(
                 address,
-                crate::bonjour_macos::P2pPeer {
+                crate::bonjour_apple::P2pPeer {
                     instance: format!("direct-{}", address.to_string().replace(':', "")),
                     host: computer_name.clone(),
                     address,
@@ -946,7 +947,7 @@ pub extern "C" fn airdrop_browse_mdns(scope_id: u32, timeout_ms: u32) -> *mut c_
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 fn merge_p2p_peers(direct: Vec<MdnsPeerDto>, mdns: Vec<MdnsPeerDto>) -> Vec<MdnsPeerDto> {
     let mut merged: HashMap<(String, u32), MdnsPeerDto> = HashMap::new();
     for peer in direct {
@@ -1071,17 +1072,18 @@ async fn discover_owly_awdl_peers(
 #[no_mangle]
 pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<MdnsPeerDto>, String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
+            ensure_rustls_provider();
             let rt = shared_rt()?;
             let timeout = Duration::from_millis(u64::from(timeout_ms.max(50)));
             let (bonjour, direct) = rt.block_on(async {
                 tokio::join!(
-                    crate::bonjour_macos::browse_airdrop_p2p(timeout),
+                    crate::bonjour_apple::browse_airdrop_p2p(timeout),
                     discover_awdl_route_peers(timeout)
                 )
             });
-            let to_dto = |p: crate::bonjour_macos::P2pPeer| MdnsPeerDto {
+            let to_dto = |p: crate::bonjour_apple::P2pPeer| MdnsPeerDto {
                 instance: p.instance,
                 host: p.host,
                 address: p.address.to_string(),
@@ -1140,7 +1142,7 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
             }
             result
         }
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "linux"))))]
         {
             let awdl_c = CString::new("awdl0").expect("static");
             let scope_id = unsafe { libc::if_nametoindex(awdl_c.as_ptr()) };

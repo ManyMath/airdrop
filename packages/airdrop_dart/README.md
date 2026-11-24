@@ -70,9 +70,10 @@ same-host UI suppression as a wire-protocol failure.
 - Linux: `libdbus-1-dev` (or `dbus-devel` on Fedora) when building from source, plus `avahi-daemon` (optional) and BlueZ for BLE.
 - Android: NDK 27 or newer. FFI + TLS transfer builds natively; BLE scanning
   additionally requires the explicit [Android host setup](android/README.md).
-- Apple: Xcode. Host apps using Bluetooth must declare
-  `NSBluetoothAlwaysUsageDescription`; sandboxed macOS apps also need the
-  Bluetooth and outgoing/incoming network entitlements appropriate to their use.
+- Apple: Xcode. Host apps using Bluetooth or AWDL/Bonjour on macOS, iOS, and iPadOS must declare
+  `NSBluetoothAlwaysUsageDescription`, `NSLocalNetworkUsageDescription`, and
+  `NSBonjourServices` containing `_airdrop._tcp` in `Info.plist`; sandboxed macOS apps also need the
+  Bluetooth and outgoing/incoming network entitlements appropriate to their use. Note that Apple restricts access to the native `com.apple.developer.networking.awdl` / Apple-private AirDrop sheets to Apple entitlements, so unentitled iOS apps can use BLE Continuity, Bonjour P2P (`SO_RECV_ANYIF`), and AirDrop TLS where the kernel permits, with route sysctl gracefully returning empty when sandboxed.
 
 ## Building
 
