@@ -84,6 +84,9 @@ external Pointer<Utf8> airdropBrowseMdns(int scopeId, int timeoutMs);
 @Native<Pointer<Utf8> Function(Uint32)>(symbol: 'airdrop_browse_p2p')
 external Pointer<Utf8> airdropBrowseP2p(int timeoutMs);
 
+@Native<Pointer<Utf8> Function(Int32)>(symbol: 'airdrop_owly_status')
+external Pointer<Utf8> airdropOwlyStatus(int includeProbe);
+
 @Native<Pointer<Utf8> Function(Pointer<Utf8>, Uint32, Uint16)>(
   symbol: 'airdrop_discover_peer',
 )

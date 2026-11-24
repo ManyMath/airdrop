@@ -40,6 +40,75 @@ class AirdropPeer {
   final bool direct;
 }
 
+/// MDNS-7 announcement burst parameters reported by `owlyd`.
+class OwlyAnnounce {
+  const OwlyAnnounce({
+    required this.count,
+    required this.intervalUs,
+    required this.pauseUs,
+  });
+
+  final int count;
+  final int intervalUs;
+  final int pauseUs;
+}
+
+/// Active AWDL link metadata exposed by `owlyd`.
+class OwlyLink {
+  const OwlyLink({
+    required this.interfaceName,
+    required this.index,
+    required this.mac,
+    required this.address,
+    this.announce,
+  });
+
+  final String interfaceName;
+  final int index;
+  final String mac;
+  final String address;
+  final OwlyAnnounce? announce;
+}
+
+/// An AWDL peer reported by `owlyd` (`Peers` D-Bus property).
+class OwlyPeer {
+  const OwlyPeer({
+    required this.mac,
+    required this.address,
+    this.rssi,
+    this.port,
+  });
+
+  final String mac;
+  final String address;
+  final int? rssi;
+
+  /// Randomized AirDrop TCP port advertised in Service Response TLV type 2,
+  /// or `null` when the peer uses Apple's default port `8770`.
+  final int? port;
+}
+
+/// Snapshot of Linux `owlyd` status, active lease/link, and AWDL peers.
+class OwlyStatus {
+  const OwlyStatus({
+    required this.available,
+    this.state,
+    required this.lease,
+    this.link,
+    required this.peers,
+    this.probe,
+    this.error,
+  });
+
+  final bool available;
+  final String? state;
+  final int lease;
+  final OwlyLink? link;
+  final List<OwlyPeer> peers;
+  final Map<String, dynamic>? probe;
+  final String? error;
+}
+
 /// Information returned by an AirDrop receiver on `POST /Discover`.
 class AirdropDiscoverInfo {
   const AirdropDiscoverInfo({
@@ -331,6 +400,11 @@ class AirdropTransfer {
     required Uint8List tag,
     List<Uint8List> hashes = const [],
   }) => impl.buildBleAdvertV3(tag: tag, hashes: hashes);
+
+  /// Queries Linux `owlyd` D-Bus state, active AWDL link, and peers (including
+  /// any randomized Service Response TLV AirDrop port).
+  static Future<OwlyStatus> owlyStatus({bool includeProbe = false}) =>
+      impl.owlyStatus(includeProbe: includeProbe);
 }
 
 void _checkTarget(int scopeId, int port, int receiverFlags) {

@@ -17,6 +17,14 @@ Future<List<AirdropPeer>> browseMdns({
 Future<List<AirdropPeer>> browseP2p({required Duration timeout}) async =>
     throw UnsupportedError('AirDrop P2P browse is unavailable on web.');
 
+Future<OwlyStatus> owlyStatus({required bool includeProbe}) async =>
+    const OwlyStatus(
+      available: false,
+      lease: 0,
+      peers: [],
+      error: 'owlyd is unavailable on web.',
+    );
+
 Future<AirdropDiscoverInfo> discoverPeer({
   required String address,
   required int scopeId,

@@ -14,7 +14,7 @@ use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
 #[cfg(target_os = "linux")]
 use owly_airdrop::proto::mdns::Burst;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use owly_airdrop::proto::mdns::SUPPORTS_DVZIP;
 use owly_airdrop::proto::mdns::{BrowseEvent, Service, RECEIVER_FLAGS};
 use owly_airdrop::proto::messages::Offer;
@@ -77,6 +77,17 @@ fn is_awdl_interface_name(name: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn awdl_mdns_burst(scope_id: u32) -> Option<Burst> {
+    if let Some(link) = crate::owly_linux::active_link() {
+        if link.index == scope_id {
+            if let Some(a) = link.announce {
+                return Some(Burst {
+                    count: a.count,
+                    interval: Duration::from_micros(u64::from(a.interval_us)),
+                    pause: Duration::from_micros(u64::from(a.pause_us)),
+                });
+            }
+        }
+    }
     interface_name(scope_id)
         .filter(|name| is_awdl_interface_name(name))
         .map(|_| Burst {
@@ -284,7 +295,7 @@ impl AirdropReceiverHandle {
             let instance = next_service_id()?;
             #[cfg(target_os = "linux")]
             {
-                if awdl_mdns_burst(scope_id).is_some() {
+                if crate::owly_linux::is_awdl_scope(scope_id) {
                     Some(register_owly_mdns(
                         runtime,
                         scope_id,
@@ -574,61 +585,65 @@ pub struct AirdropSendHandle {
 
 fn browse_scope_sync(scope_id: u32, timeout_ms: u32) -> Result<Vec<MdnsPeerDto>, String> {
     #[cfg(target_os = "linux")]
-    if let Ok(peers) = crate::avahi_linux::browse_avahi(scope_id, timeout_ms) {
-        return Ok(peers
-            .into_iter()
-            .map(|p| MdnsPeerDto {
-                instance: p.instance,
-                host: p.host,
-                address: p.address.to_string(),
-                scope_id: p.scope_id,
-                port: p.port,
-                flags: p.flags,
-                computer_name: None,
-                model_name: None,
-                direct: false,
-            })
-            .collect());
+    if !crate::owly_linux::is_awdl_scope(scope_id) {
+        if let Ok(peers) = crate::avahi_linux::browse_avahi(scope_id, timeout_ms) {
+            return Ok(peers
+                .into_iter()
+                .map(|p| MdnsPeerDto {
+                    instance: p.instance,
+                    host: p.host,
+                    address: p.address.to_string(),
+                    scope_id: p.scope_id,
+                    port: p.port,
+                    flags: p.flags,
+                    computer_name: None,
+                    model_name: None,
+                    direct: false,
+                })
+                .collect());
+        }
     }
 
     let rt = shared_rt()?;
-    rt.block_on(async move {
-        let mut browse = Mdns::new(scope_id)
-            .browse()
-            .await
-            .map_err(|e| format!("mDNS browse on scope {scope_id}: {e}"))?;
-        let mut found: HashMap<String, MdnsPeerDto> = HashMap::new();
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms.max(50)));
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => break,
-                maybe = browse.events.recv() => match maybe {
-                    Some(BrowseEvent::Found(f)) => {
-                        found.insert(
-                            f.instance.clone(),
-                            MdnsPeerDto {
-                                instance: f.instance,
-                                host: f.host,
-                                address: f.addr.to_string(),
-                                scope_id,
-                                port: f.port,
-                                flags: f.flags,
-                                computer_name: None,
-                                model_name: None,
-                                direct: false,
-                            },
-                        );
-                    }
-                    Some(BrowseEvent::Lost(id)) => {
-                        found.remove(&id);
-                    }
-                    None => break,
+    rt.block_on(browse_scope_async(scope_id, timeout_ms))
+}
+
+async fn browse_scope_async(scope_id: u32, timeout_ms: u32) -> Result<Vec<MdnsPeerDto>, String> {
+    let mut browse = Mdns::new(scope_id)
+        .browse()
+        .await
+        .map_err(|e| format!("mDNS browse on scope {scope_id}: {e}"))?;
+    let mut found: HashMap<String, MdnsPeerDto> = HashMap::new();
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms.max(50)));
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            maybe = browse.events.recv() => match maybe {
+                Some(BrowseEvent::Found(f)) => {
+                    found.insert(
+                        f.instance.clone(),
+                        MdnsPeerDto {
+                            instance: f.instance,
+                            host: f.host,
+                            address: f.addr.to_string(),
+                            scope_id,
+                            port: f.port,
+                            flags: f.flags,
+                            computer_name: None,
+                            model_name: None,
+                            direct: false,
+                        },
+                    );
                 }
+                Some(BrowseEvent::Lost(id)) => {
+                    found.remove(&id);
+                }
+                None => break,
             }
         }
-        Ok(found.into_values().collect())
-    })
+    }
+    Ok(found.into_values().collect())
 }
 
 /// Probe native AWDL neighbor routes directly, as current Owly does under
@@ -854,10 +869,128 @@ pub extern "C" fn airdrop_browse_mdns(scope_id: u32, timeout_ms: u32) -> *mut c_
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn merge_p2p_peers(direct: Vec<MdnsPeerDto>, mdns: Vec<MdnsPeerDto>) -> Vec<MdnsPeerDto> {
+    let mut merged: HashMap<(String, u32), MdnsPeerDto> = HashMap::new();
+    for peer in direct {
+        merged.insert((peer.address.clone(), peer.scope_id), peer);
+    }
+    // A resolved DNS-SD service carries an authoritative port and capability
+    // flags, so it wins over a direct DISC-5 probe while preserving any
+    // /Discover name/model metadata gathered earlier.
+    for mut peer in mdns {
+        let key = (peer.address.clone(), peer.scope_id);
+        if let Some(prev) = merged.get(&key) {
+            if peer.computer_name.is_none() {
+                peer.computer_name = prev.computer_name.clone();
+            }
+            if peer.model_name.is_none() {
+                peer.model_name = prev.model_name.clone();
+            }
+        }
+        merged.insert(key, peer);
+    }
+    let mut peers = merged.into_values().collect::<Vec<_>>();
+    peers.sort_by(|a, b| a.address.cmp(&b.address).then(a.port.cmp(&b.port)));
+    peers
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_owly_targets<F>(
+    timeout: Duration,
+    mut fetch_targets: F,
+) -> Result<Vec<MdnsPeerDto>, String>
+where
+    F: FnMut() -> Result<Vec<(String, Ipv6Addr, u32, u16)>, String>,
+{
+    use futures_util::{stream, StreamExt};
+
+    let sender = Arc::new(
+        Sender::new(SenderConfig::new("airdrop", next_service_id()?))
+            .map_err(|e| format!("sender init: {e}"))?,
+    );
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut found: HashMap<(Ipv6Addr, u16), MdnsPeerDto> = HashMap::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let targets = fetch_targets()?
+            .into_iter()
+            .filter(|(_, addr, _, port)| !found.contains_key(&(*addr, *port)))
+            .take(128)
+            .collect::<Vec<_>>();
+        let probe_timeout = remaining.min(Duration::from_millis(1500));
+        let attempts = stream::iter(targets.into_iter().map(|(label, address, scope_id, port)| {
+            let sender = sender.clone();
+            async move {
+                let target = SocketAddrV6::new(address, port, 0, scope_id);
+                let response =
+                    match tokio::time::timeout(probe_timeout, sender.discover(target)).await {
+                        Ok(Ok(Some(response))) => response,
+                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(None),
+                    };
+                Ok::<_, String>(Some((label, address, scope_id, port, response)))
+            }
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+
+        for (label, address, scope_id, port, response) in
+            attempts.into_iter().filter_map(Result::ok).flatten()
+        {
+            let computer_name = response.computer_name;
+            let model_name = response.model_name;
+            found.insert(
+                (address, port),
+                MdnsPeerDto {
+                    instance: label,
+                    host: computer_name.clone(),
+                    address: address.to_string(),
+                    scope_id,
+                    port,
+                    flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+                    computer_name: Some(computer_name),
+                    model_name,
+                    direct: true,
+                },
+            );
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
+    }
+    Ok(found.into_values().collect())
+}
+
+#[cfg(target_os = "linux")]
+async fn discover_owly_awdl_peers(
+    scope_id: u32,
+    timeout: Duration,
+) -> Result<Vec<MdnsPeerDto>, String> {
+    probe_owly_targets(timeout, || {
+        let peers = crate::owly_linux::list_peers()?;
+        Ok(peers
+            .into_iter()
+            .filter_map(|p| {
+                let addr: Ipv6Addr = p.address.parse().ok()?;
+                Some((p.mac, addr, scope_id, p.port.unwrap_or(8770)))
+            })
+            .collect())
+    })
+    .await
+}
+
 /// Browse `_airdrop._tcp` over native peer-to-peer Wi-Fi / AWDL:
 /// - macOS: `libSystem` Bonjour `DNSServiceBrowse` with
 ///   `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL`, which wakes `awdl0` rootless.
-/// - Linux/other Unix: browses the `awdl0` interface (`owly` daemon) via `owly-airdrop` mDNS.
+/// - Linux/other Unix: browses the `awdl0` interface (`owly` daemon) via `owly-airdrop` mDNS
+///   and probes `owlyd`'s AWDL peers (using any randomized port advertised in Service Response TLV).
 #[no_mangle]
 pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<MdnsPeerDto>, String> {
@@ -871,44 +1004,66 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
                     discover_awdl_route_peers(timeout)
                 )
             });
-            let mut merged = HashMap::new();
-            if let Ok(peers) = direct.as_ref() {
-                for peer in peers {
-                    merged.insert((peer.address, peer.scope_id), peer.clone());
-                }
+            let to_dto = |p: crate::bonjour_macos::P2pPeer| MdnsPeerDto {
+                instance: p.instance,
+                host: p.host,
+                address: p.address.to_string(),
+                scope_id: p.scope_id,
+                port: p.port,
+                flags: p.flags,
+                computer_name: p.computer_name,
+                model_name: p.model_name,
+                direct: p.direct,
+            };
+            if bonjour.is_err() && direct.is_err() {
+                return Err(format!(
+                    "Bonjour P2P failed: {}; direct AWDL discovery failed: {}",
+                    bonjour.unwrap_err(),
+                    direct.unwrap_err()
+                ));
             }
-            if let Ok(peers) = bonjour.as_ref() {
-                // A resolved DNS-SD service carries an authoritative port and
-                // capability flags, so it wins over a direct DISC-5 probe.
-                for peer in peers {
-                    merged.insert((peer.address, peer.scope_id), peer.clone());
-                }
-            }
-            if merged.is_empty() {
-                if let (Err(bonjour_error), Err(direct_error)) = (bonjour, direct) {
-                    return Err(format!(
-                        "Bonjour P2P failed: {bonjour_error}; direct AWDL discovery failed: \
-                         {direct_error}"
-                    ));
-                }
-            }
-            let peers = merged.into_values().collect::<Vec<_>>();
-            Ok(peers
+            let direct_dtos = direct.unwrap_or_default().into_iter().map(to_dto).collect();
+            let mdns_dtos = bonjour
+                .unwrap_or_default()
                 .into_iter()
-                .map(|p| MdnsPeerDto {
-                    instance: p.instance,
-                    host: p.host,
-                    address: p.address.to_string(),
-                    scope_id: p.scope_id,
-                    port: p.port,
-                    flags: p.flags,
-                    computer_name: p.computer_name,
-                    model_name: p.model_name,
-                    direct: p.direct,
-                })
-                .collect())
+                .map(to_dto)
+                .collect();
+            Ok(merge_p2p_peers(direct_dtos, mdns_dtos))
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        {
+            let active_link = crate::owly_linux::active_link();
+            let scope_id = active_link.map(|l| l.index).unwrap_or_else(|| {
+                let awdl_c = CString::new("awdl0").expect("static");
+                unsafe { libc::if_nametoindex(awdl_c.as_ptr()) }
+            });
+            if scope_id == 0 {
+                return Err("awdl0 interface not found (start owly radio first)".to_string());
+            }
+            let wake_guard = crate::ble_adv::try_start_ephemeral_wake();
+            let rt = shared_rt()?;
+            let timeout = Duration::from_millis(u64::from(timeout_ms.max(50)));
+            let result = rt.block_on(async {
+                let (mdns, direct) = tokio::join!(
+                    browse_scope_async(scope_id, timeout_ms),
+                    discover_owly_awdl_peers(scope_id, timeout)
+                );
+                match (mdns, direct) {
+                    (Err(mdns_err), Err(direct_err)) => Err(format!(
+                        "mDNS browse failed: {mdns_err}; owlyd AWDL peer probe failed: {direct_err}"
+                    )),
+                    (mdns, direct) => Ok(merge_p2p_peers(
+                        direct.unwrap_or_default(),
+                        mdns.unwrap_or_default(),
+                    )),
+                }
+            });
+            if let Some(wake) = wake_guard {
+                wake.stop();
+            }
+            result
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
         {
             let awdl_c = CString::new("awdl0").expect("static");
             let scope_id = unsafe { libc::if_nametoindex(awdl_c.as_ptr()) };
@@ -932,6 +1087,33 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
         }
         Err(_) => {
             set_last_error("panic in airdrop_browse_p2p");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Inspect Linux `owlyd` daemon status, active link, and discovered AWDL peers
+/// (including randomized Service Response TLV ports), returning JSON (`airdrop_string_free`).
+#[no_mangle]
+pub extern "C" fn airdrop_owly_status(include_probe: c_int) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "linux")]
+        {
+            into_c_json(&crate::owly_linux::status(include_probe != 0))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = include_probe;
+            cstring_sanitized(
+                r#"{"available":false,"lease":0,"peers":[],"error":"owlyd is Linux-only"}"#,
+            )
+            .into_raw()
+        }
+    }));
+    match res {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            set_last_error("panic in airdrop_owly_status");
             std::ptr::null_mut()
         }
     }
@@ -1681,6 +1863,76 @@ mod tests {
         });
         respond_thread.join().unwrap();
         assert_eq!(url_val["status"], "delivered");
+
+        airdrop_receiver_stop(recv);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owly_probe_uses_randomized_service_response_port_and_delivers_payload() {
+        ensure_rustls_provider();
+        let tmp_recv = tempfile::tempdir().unwrap();
+        let tmp_send = tempfile::tempdir().unwrap();
+        let file_path = tmp_send.path().join("quickshare-sim.bin");
+        let payload = b"randomized-service-response-port-payload";
+        std::fs::write(&file_path, payload).unwrap();
+
+        let bind = CString::new("::1").unwrap();
+        let r_name = CString::new("AndroidQuickShareSim").unwrap();
+        let r_model = CString::new("Android").unwrap();
+        let save_dir = CString::new(tmp_recv.path().to_str().unwrap()).unwrap();
+
+        let recv = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                r_name.as_ptr(),
+                r_model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                1,
+                1 << 30,
+                1024,
+                8,
+            )
+        };
+        assert!(!recv.is_null());
+        let random_port = airdrop_receiver_port(recv);
+        assert_ne!(random_port, 0);
+        assert_ne!(random_port, 8770);
+
+        let rt = shared_rt().unwrap();
+        let discovered = rt
+            .block_on(probe_owly_targets(Duration::from_secs(2), || {
+                Ok(vec![(
+                    "02:00:00:00:00:24".to_string(),
+                    Ipv6Addr::LOCALHOST,
+                    0,
+                    random_port,
+                )])
+            }))
+            .unwrap();
+        assert_eq!(discovered.len(), 1);
+        let peer = &discovered[0];
+        assert_eq!(peer.port, random_port);
+        assert_eq!(peer.computer_name.as_deref(), Some("AndroidQuickShareSim"));
+        assert_eq!(peer.model_name.as_deref(), Some("Android"));
+        assert!(peer.direct);
+
+        let target = SocketAddrV6::new(peer.address.parse().unwrap(), peer.port, 0, peer.scope_id);
+        let res = send_payload_blocking(
+            target,
+            peer.flags,
+            "LinuxOwlySender".to_string(),
+            Payload::Files(vec![file_path]),
+        )
+        .unwrap();
+        assert_eq!(res.status, "delivered");
+        assert_eq!(
+            std::fs::read(tmp_recv.path().join("quickshare-sim.bin")).unwrap(),
+            payload
+        );
 
         airdrop_receiver_stop(recv);
     }

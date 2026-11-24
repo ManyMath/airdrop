@@ -111,6 +111,52 @@ Future<List<AirdropPeer>> browseP2p({required Duration timeout}) {
   });
 }
 
+Future<OwlyStatus> owlyStatus({required bool includeProbe}) {
+  return Isolate.run(() {
+    final raw = _takeJsonString(
+      airdropOwlyStatus(includeProbe ? 1 : 0),
+      'airdrop_owly_status',
+    );
+    final m = jsonDecode(raw) as Map<String, dynamic>;
+    final rawLink = m['link'] as Map<String, dynamic>?;
+    final rawAnnounce = rawLink?['announce'] as Map<String, dynamic>?;
+    final link = rawLink == null
+        ? null
+        : OwlyLink(
+            interfaceName: rawLink['interface'] as String,
+            index: (rawLink['index'] as num).toInt(),
+            mac: rawLink['mac'] as String,
+            address: rawLink['address'] as String,
+            announce: rawAnnounce == null
+                ? null
+                : OwlyAnnounce(
+                    count: (rawAnnounce['count'] as num).toInt(),
+                    intervalUs: (rawAnnounce['intervalUs'] as num).toInt(),
+                    pauseUs: (rawAnnounce['pauseUs'] as num).toInt(),
+                  ),
+          );
+    final rawPeers = (m['peers'] as List<dynamic>? ?? const []);
+    final peers = rawPeers.map((item) {
+      final pm = item as Map<String, dynamic>;
+      return OwlyPeer(
+        mac: pm['mac'] as String,
+        address: pm['address'] as String,
+        rssi: (pm['rssi'] as num?)?.toInt(),
+        port: (pm['port'] as num?)?.toInt(),
+      );
+    }).toList();
+    return OwlyStatus(
+      available: m['available'] as bool? ?? false,
+      state: m['state'] as String?,
+      lease: (m['lease'] as num?)?.toInt() ?? 0,
+      link: link,
+      peers: peers,
+      probe: m['probe'] as Map<String, dynamic>?,
+      error: m['error'] as String?,
+    );
+  });
+}
+
 Future<AirdropDiscoverInfo> discoverPeer({
   required String address,
   required int scopeId,

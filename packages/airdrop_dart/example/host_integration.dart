@@ -1,9 +1,11 @@
 // Native host-to-host integration helper.
 //
 // From packages/airdrop_dart:
+//   dart run example/host_integration.dart browse-p2p [timeoutSeconds]
 //   dart run example/host_integration.dart receive <bind> <port> <dir> [timeoutSeconds]
 //   dart run example/host_integration.dart receive-p2p <interface> <port> <dir> [timeoutSeconds]
-//   dart run example/host_integration.dart send-file <addr> <port> <path> [scopeId]
+//   dart run example/host_integration.dart send-file <addr> <port> <path> [scopeId] [flags]
+//   dart run example/host_integration.dart send-p2p <nameOrInstance> <path> [timeoutSeconds]
 //
 // The receiver intentionally auto-accepts. Use it only on a controlled test
 // network; it limits each upload to 64 MiB, 64 entries, and two connections.
@@ -14,6 +16,23 @@ import 'dart:io';
 import 'package:airdrop/airdrop.dart';
 
 Future<void> main(List<String> args) async {
+  if (args.isNotEmpty && args.first == 'browse-p2p') {
+    final timeoutSeconds = args.length >= 2 ? int.parse(args[1]) : 5;
+    final peers = await AirdropTransfer.browseP2p(
+      timeout: Duration(seconds: timeoutSeconds),
+    );
+    for (final peer in peers) {
+      print(
+        'PEER instance=${peer.instance} host=${peer.host} '
+        'address=${peer.address} scope=${peer.scopeId} port=${peer.port} '
+        'flags=0x${peer.flags.toRadixString(16)} '
+        'computerName=${peer.computerName ?? ''} '
+        'modelName=${peer.modelName ?? ''} direct=${peer.direct}',
+      );
+    }
+    return;
+  }
+
   if (args.length >= 4 && args.first == 'receive') {
     await _receive(
       bindAddress: args[1],
@@ -49,10 +68,12 @@ Future<void> main(List<String> args) async {
     final port = int.parse(args[2]);
     final path = args[3];
     final scopeId = args.length >= 5 ? int.parse(args[4]) : 0;
+    final flags = args.length >= 6 ? int.parse(args[5]) : 0x089;
     final result = await AirdropTransfer.sendFiles(
       address: address,
       scopeId: scopeId,
       port: port,
+      receiverFlags: flags,
       senderName: 'DartIntegrationSender',
       paths: [path],
     );
@@ -63,11 +84,51 @@ Future<void> main(List<String> args) async {
     return;
   }
 
+  if (args.length >= 3 && args.first == 'send-p2p') {
+    final query = args[1];
+    final path = args[2];
+    final timeoutSeconds = args.length >= 4 ? int.parse(args[3]) : 10;
+    final peers = await AirdropTransfer.browseP2p(
+      timeout: Duration(seconds: timeoutSeconds),
+    );
+    final match = peers.where(
+      (p) =>
+          p.computerName == query ||
+          p.instance == query ||
+          p.host == query ||
+          p.address == query,
+    );
+    if (match.isEmpty) {
+      throw StateError(
+        'no P2P peer matching $query found (${peers.length} total)',
+      );
+    }
+    final peer = match.first;
+    final result = await AirdropTransfer.sendFiles(
+      address: peer.address,
+      scopeId: peer.scopeId,
+      port: peer.port,
+      receiverFlags: peer.flags,
+      senderName: 'DartIntegrationSender',
+      paths: [path],
+    );
+    print(
+      'SEND_RESULT peer=${peer.computerName ?? peer.instance} '
+      'port=${peer.port} status=${result.status} reason=${result.reason ?? ''}',
+    );
+    if (result.status != AirdropSendStatus.delivered) {
+      throw StateError('send did not complete: ${result.status}');
+    }
+    return;
+  }
+
   stderr.writeln(
     'Usage:\n'
+    '  browse-p2p [timeoutSeconds]\n'
     '  receive <bind> <port> <dir> [timeoutSeconds]\n'
     '  receive-p2p <interface> <port> <dir> [timeoutSeconds]\n'
-    '  send-file <addr> <port> <path> [scopeId]',
+    '  send-file <addr> <port> <path> [scopeId] [flags]\n'
+    '  send-p2p <nameOrInstance> <path> [timeoutSeconds]',
   );
   exitCode = 64;
 }

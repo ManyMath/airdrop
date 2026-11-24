@@ -310,4 +310,13 @@ void main() {
       await secondDir.delete(recursive: true);
     }
   });
+
+  test('owlyStatus reports structured daemon and peer metadata', () async {
+    final status = await AirdropTransfer.owlyStatus(includeProbe: true);
+    expect(status.lease, greaterThanOrEqualTo(0));
+    expect(status.peers, isA<List<OwlyPeer>>());
+    if (!status.available) {
+      expect(status.error, isNotNull);
+    }
+  });
 }
