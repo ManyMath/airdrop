@@ -71,7 +71,12 @@ fn layer(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", test))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows",
+    test
+))]
 pub(crate) fn classify_usb_id(
     vid: &str,
     pid: &str,
@@ -572,24 +577,342 @@ fn macos_report() -> CapabilityReport {
     }
 }
 
+#[cfg(any(target_os = "ios", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IosRuntimeProbe {
+    awdl0_index: u32,
+    llw0_index: u32,
+    en0_index: u32,
+    awdl0_has_link_local: bool,
+    en0_has_link_local: bool,
+    in_app_bundle: bool,
+    has_bluetooth_usage: bool,
+    has_local_network_usage: bool,
+    has_airdrop_bonjour: bool,
+}
+
 #[cfg(target_os = "ios")]
-fn ios_report() -> CapabilityReport {
+mod ios_probe {
+    use std::ffi::{c_char, c_void, CStr, CString};
+
+    use super::IosRuntimeProbe;
+
+    type CFBundleRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFTypeID = usize;
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFBundleGetMainBundle() -> CFBundleRef;
+        fn CFBundleGetIdentifier(bundle: CFBundleRef) -> CFStringRef;
+        fn CFBundleGetValueForInfoDictionaryKey(bundle: CFBundleRef, key: CFStringRef)
+            -> CFTypeRef;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: CFStringEncoding,
+        ) -> CFStringRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFArrayGetTypeID() -> CFTypeID;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> u8;
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    struct CfRefGuard(CFTypeRef);
+
+    impl Drop for CfRefGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct FreeIfAddrs(*mut libc::ifaddrs);
+
+    impl Drop for FreeIfAddrs {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    fn if_index(name: &str) -> u32 {
+        let Ok(c_name) = CString::new(name) else {
+            return 0;
+        };
+        unsafe { libc::if_nametoindex(c_name.as_ptr()) }
+    }
+
+    fn probe_iface_link_locals() -> (bool, bool) {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+            return (false, false);
+        }
+        let _guard = FreeIfAddrs(ifap);
+        let mut awdl0_ll = false;
+        let mut en0_ll = false;
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = unsafe { &*cur };
+            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                let ifa_name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+                let is_awdl = ifa_name == "awdl0";
+                let is_en0 = ifa_name == "en0";
+                if (is_awdl || is_en0)
+                    && unsafe { (*ifa.ifa_addr).sa_family } as i32 == libc::AF_INET6
+                {
+                    let sin6 = unsafe {
+                        std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>())
+                    };
+                    let raw = sin6.sin6_addr.s6_addr;
+                    if raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80 {
+                        if is_awdl {
+                            awdl0_ll = true;
+                        }
+                        if is_en0 {
+                            en0_ll = true;
+                        }
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        (awdl0_ll, en0_ll)
+    }
+
+    fn cf_string_value(val: CFTypeRef) -> Option<String> {
+        if val.is_null() || unsafe { CFGetTypeID(val) != CFStringGetTypeID() } {
+            return None;
+        }
+        let char_len = unsafe { CFStringGetLength(val) };
+        if char_len <= 0 {
+            return None;
+        }
+        let cap = (char_len as usize)
+            .saturating_mul(4)
+            .saturating_add(1)
+            .clamp(16, 16384);
+        let mut buf = vec![0 as c_char; cap];
+        let ok = unsafe {
+            CFStringGetCString(
+                val,
+                buf.as_mut_ptr(),
+                buf.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .ok()?
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    fn info_plist_value(bundle: CFBundleRef, key: &str) -> CFTypeRef {
+        let Ok(c_key) = CString::new(key) else {
+            return std::ptr::null();
+        };
+        let key_cf = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c_key.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        if key_cf.is_null() {
+            return std::ptr::null();
+        }
+        let _key_guard = CfRefGuard(key_cf);
+        unsafe { CFBundleGetValueForInfoDictionaryKey(bundle, key_cf) }
+    }
+
+    fn has_airdrop_bonjour_service(val: CFTypeRef) -> bool {
+        if val.is_null() || unsafe { CFGetTypeID(val) != CFArrayGetTypeID() } {
+            return false;
+        }
+        let count = unsafe { CFArrayGetCount(val) };
+        for i in 0..count {
+            let elem = unsafe { CFArrayGetValueAtIndex(val, i) };
+            if cf_string_value(elem).is_some_and(|s| s == "_airdrop._tcp" || s == "_airdrop._tcp.")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn probe_ios_runtime() -> IosRuntimeProbe {
+        let (awdl0_has_link_local, en0_has_link_local) = probe_iface_link_locals();
+        let bundle = unsafe { CFBundleGetMainBundle() };
+        let in_app_bundle =
+            !bundle.is_null() && !unsafe { CFBundleGetIdentifier(bundle) }.is_null();
+        let (has_bluetooth_usage, has_local_network_usage, has_airdrop_bonjour) = if in_app_bundle {
+            (
+                cf_string_value(info_plist_value(
+                    bundle,
+                    "NSBluetoothAlwaysUsageDescription",
+                ))
+                .is_some(),
+                cf_string_value(info_plist_value(bundle, "NSLocalNetworkUsageDescription"))
+                    .is_some(),
+                has_airdrop_bonjour_service(info_plist_value(bundle, "NSBonjourServices")),
+            )
+        } else {
+            (false, false, false)
+        };
+        IosRuntimeProbe {
+            awdl0_index: if_index("awdl0"),
+            llw0_index: if_index("llw0"),
+            en0_index: if_index("en0"),
+            awdl0_has_link_local,
+            en0_has_link_local,
+            in_app_bundle,
+            has_bluetooth_usage,
+            has_local_network_usage,
+            has_airdrop_bonjour,
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn missing_ios_bonjour_keys(probe: IosRuntimeProbe) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if probe.in_app_bundle {
+        if !probe.has_local_network_usage {
+            missing.push("NSLocalNetworkUsageDescription");
+        }
+        if !probe.has_airdrop_bonjour {
+            missing.push("NSBonjourServices (_airdrop._tcp)");
+        }
+    }
+    missing
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn ios_report_from_probe(probe: IosRuntimeProbe) -> CapabilityReport {
     let mut details = BTreeMap::new();
-    let awdl_c = std::ffi::CString::new("awdl0").expect("static");
-    let awdl_idx = unsafe { libc::if_nametoindex(awdl_c.as_ptr()) };
-    details.insert("awdl0Index".to_string(), awdl_idx.to_string());
+    details.insert("awdl0Index".to_string(), probe.awdl0_index.to_string());
+    details.insert("llw0Index".to_string(), probe.llw0_index.to_string());
+    details.insert("en0Index".to_string(), probe.en0_index.to_string());
+    details.insert(
+        "awdl0HasLinkLocal".to_string(),
+        probe.awdl0_has_link_local.to_string(),
+    );
+    details.insert(
+        "en0HasLinkLocal".to_string(),
+        probe.en0_has_link_local.to_string(),
+    );
+    details.insert("inAppBundle".to_string(), probe.in_app_bundle.to_string());
+    details.insert(
+        "hasBluetoothUsageDescription".to_string(),
+        probe.has_bluetooth_usage.to_string(),
+    );
+    details.insert(
+        "hasLocalNetworkUsageDescription".to_string(),
+        probe.has_local_network_usage.to_string(),
+    );
+    details.insert(
+        "hasAirdropBonjourService".to_string(),
+        probe.has_airdrop_bonjour.to_string(),
+    );
+
+    let (ble_avail, ble_reason) = if !probe.in_app_bundle || probe.has_bluetooth_usage {
+        (
+            CapabilityAvailability::Available,
+            if probe.in_app_bundle {
+                "CoreBluetooth CBCentralManager configured with top-level NSBluetoothAlwaysUsageDescription"
+                    .to_string()
+            } else {
+                "Non-bundle iOS test process; host app bundles require top-level NSBluetoothAlwaysUsageDescription"
+                    .to_string()
+            },
+        )
+    } else {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            "Missing top-level NSBluetoothAlwaysUsageDescription in Info.plist".to_string(),
+        )
+    };
+
+    let missing_bonjour = missing_ios_bonjour_keys(probe);
+    let (bonjour_avail, bonjour_reason) = if missing_bonjour.is_empty() {
+        (
+            CapabilityAvailability::Available,
+            if probe.awdl0_index != 0 {
+                format!(
+                    "libSystem DNSServiceBrowse/Register P2P configured (awdl0Index={})",
+                    probe.awdl0_index
+                )
+            } else {
+                "libSystem DNSServiceBrowse/Register P2P configured (awdl0Index=0)".to_string()
+            },
+        )
+    } else {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            format!(
+                "Missing top-level Info.plist key(s): {}",
+                missing_bonjour.join(", ")
+            ),
+        )
+    };
+
+    let (awdl_avail, awdl_reason) = if !missing_bonjour.is_empty() {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            format!(
+                "Missing top-level Info.plist key(s): {} (required for Local Network / Bonjour P2P on iOS)",
+                missing_bonjour.join(", ")
+            ),
+        )
+    } else if probe.awdl0_index != 0 {
+        (
+            CapabilityAvailability::Available,
+            format!(
+                "Bonjour P2P + SO_RECV_ANYIF (0x1104) ready on awdl0Index={} (awdl0HasLinkLocal={}; \
+                 Apple AWDL entitlement still controls OS share sheet presentation)",
+                probe.awdl0_index, probe.awdl0_has_link_local
+            ),
+        )
+    } else {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            "awdl0 interface inactive (awdl0Index=0; Simulator or AWDL radio sleeping)".to_string(),
+        )
+    };
 
     CapabilityReport {
-        platform: std::env::consts::OS,
+        platform: "ios",
         architecture: std::env::consts::ARCH,
         usb_dongles: Vec::new(),
         layers: vec![
             layer(
                 "bleDiscovery",
-                CapabilityAvailability::Available,
+                ble_avail,
                 "CoreBluetooth CBCentralManager",
-                "Requires NSBluetoothAlwaysUsageDescription in host app Info.plist",
-                "Scan for 0x004C devices inside iOS test harness",
+                ble_reason,
+                "Grant iOS Bluetooth TCC permission and scan for 0x004C Continuity beacons",
             ),
             layer(
                 "bleWake",
@@ -607,38 +930,38 @@ fn ios_report() -> CapabilityReport {
             ),
             layer(
                 "awdlParticipation",
-                CapabilityAvailability::RequiresConfiguration,
-                "Bonjour P2P + SO_RECV_ANYIF (or Apple Bonjour port)",
-                "Requires NSLocalNetworkUsageDescription, _airdrop._tcp Info.plist, and Darwin Bonjour P2P wiring",
-                "Verify simulator and device Bonjour P2P activation on feat/ios-ipados-support",
+                awdl_avail,
+                "Bonjour P2P + SO_RECV_ANYIF (0x1104)",
+                awdl_reason,
+                "Test browseP2p and AWDL socket bind in Release build with root Info.plist keys",
             ),
             layer(
                 "bonjourDiscovery",
-                CapabilityAvailability::RequiresConfiguration,
+                bonjour_avail,
                 "libSystem DNSServiceBrowse / NSBonjourServices",
-                "Base branch restricts bonjour_macos to macOS; enabled on feat/ios-ipados-support",
-                "Run iOS simulator Bonjour browse test on feat/ios-ipados-support",
+                bonjour_reason,
+                "Browse _airdrop._tcp with kDNSServiceFlagsIncludeP2P | IncludeAWDL",
             ),
             layer(
                 "protocolDiscovery",
                 CapabilityAvailability::Available,
                 "owly-airdrop TLS POST /Discover",
-                "HTTPS/TLS protocol layer compiled cleanly in airdrop_cli",
-                "Run loopback and AWDL /Discover in iOS harness",
+                "HTTPS/TLS protocol layer compiled in airdrop_cli",
+                "Run loopback and AWDL /Discover in Release build",
             ),
             layer(
                 "send",
                 CapabilityAvailability::Available,
                 "owly-airdrop Sender",
-                "Pure-Rust rustls + CPIO sender compiled for iOS targets",
-                "Run /Ask + /Upload test inside iOS simulator",
+                "Pure-Rust rustls + CPIO sender compiled for iOS (Release AOT for devicectl launch)",
+                "Run /Ask + /Upload test on device and simulator",
             ),
             layer(
                 "receive",
                 CapabilityAvailability::Available,
                 "owly-airdrop Receiver",
-                "Pure-Rust rustls + sandbox receiver compiled for iOS targets",
-                "Run receiver test inside iOS simulator",
+                "Pure-Rust rustls + sandbox receiver compiled for iOS",
+                "Run loopback and OTA receiver test on device and simulator",
             ),
             layer(
                 "consentAndDecline",
@@ -659,11 +982,16 @@ fn ios_report() -> CapabilityReport {
                 CapabilityAvailability::Available,
                 "owly-airdrop CPIO/RelPath sandbox",
                 "Strict traversal and resource limits enforced",
-                "Run security torture tests",
+                "Run multi-file, empty, Unicode, and nested directory integrity tests",
             ),
         ],
         details,
     }
+}
+
+#[cfg(target_os = "ios")]
+fn ios_report() -> CapabilityReport {
+    ios_report_from_probe(ios_probe::probe_ios_runtime())
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -710,8 +1038,7 @@ struct AndroidPlatformSnapshot {
 }
 
 #[cfg(target_os = "android")]
-static ANDROID_PLATFORM_STATE_JSON: std::sync::Mutex<Option<String>> =
-    std::sync::Mutex::new(None);
+static ANDROID_PLATFORM_STATE_JSON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Receives the JSON platform/radio snapshot pushed from Kotlin `AirdropAndroidBridge`.
 #[cfg(target_os = "android")]
@@ -824,7 +1151,10 @@ fn build_android_report(
             "btleplugScannerInitialized".to_string(),
             s.btleplug_scanner_initialized.to_string(),
         );
-        details.insert("bleScannerReady".to_string(), s.ble_scanner_ready.to_string());
+        details.insert(
+            "bleScannerReady".to_string(),
+            s.ble_scanner_ready.to_string(),
+        );
         details.insert(
             "bluetoothEnabled".to_string(),
             s.bluetooth_enabled.to_string(),
@@ -1015,8 +1345,11 @@ fn build_android_report(
         };
         (
             CapabilityAvailability::RequiresExternalHardware,
-            format!("{qs_note} (soc={soc_desc}); attach 5 GHz USB OTG radio for owly-userspace AWDL"),
-            "Plug MT7612U (0e8d:7612) via USB OTG and call AirdropAndroidBridge.openUsbDeviceFd".to_string(),
+            format!(
+                "{qs_note} (soc={soc_desc}); attach 5 GHz USB OTG radio for owly-userspace AWDL"
+            ),
+            "Plug MT7612U (0e8d:7612) via USB OTG and call AirdropAndroidBridge.openUsbDeviceFd"
+                .to_string(),
         )
     };
 
@@ -1533,7 +1866,10 @@ mod tests {
             .iter()
             .find(|l| l.stage == "bleDiscovery")
             .unwrap();
-        assert_eq!(ble_disc.availability, CapabilityAvailability::RequiresConfiguration);
+        assert_eq!(
+            ble_disc.availability,
+            CapabilityAvailability::RequiresConfiguration
+        );
 
         let seeker_json = r#"{
           "sdkInt": 35,
@@ -1579,15 +1915,30 @@ mod tests {
             false,
         );
         assert_eq!(
-            report.layers.iter().find(|l| l.stage == "bleDiscovery").unwrap().availability,
+            report
+                .layers
+                .iter()
+                .find(|l| l.stage == "bleDiscovery")
+                .unwrap()
+                .availability,
             CapabilityAvailability::Available
         );
         assert_eq!(
-            report.layers.iter().find(|l| l.stage == "bleWake").unwrap().availability,
+            report
+                .layers
+                .iter()
+                .find(|l| l.stage == "bleWake")
+                .unwrap()
+                .availability,
             CapabilityAvailability::Available
         );
         assert_eq!(
-            report.layers.iter().find(|l| l.stage == "awdlParticipation").unwrap().availability,
+            report
+                .layers
+                .iter()
+                .find(|l| l.stage == "awdlParticipation")
+                .unwrap()
+                .availability,
             CapabilityAvailability::RequiresConfiguration
         );
         assert_eq!(report.usb_dongles.len(), 1);
@@ -1604,7 +1955,8 @@ mod tests {
 
         let mut permitted_snap = snap;
         permitted_snap.usb_devices[0].has_permission = true;
-        let permitted = build_android_report(Some(&permitted_snap), &BTreeMap::new(), &[], false, false);
+        let permitted =
+            build_android_report(Some(&permitted_snap), &BTreeMap::new(), &[], false, false);
         assert!(permitted.usb_dongles[0].driver_ready);
     }
 
@@ -1614,6 +1966,102 @@ mod tests {
         assert!(is_userspace_usb_service("libusbK"));
         assert!(!is_userspace_usb_service("netr28ux"));
         assert!(!is_userspace_usb_service(""));
+    }
+
+    #[test]
+    fn ios_capability_builder_validates_plist_and_awdl_state() {
+        let ready = ios_report_from_probe(IosRuntimeProbe {
+            awdl0_index: 16,
+            llw0_index: 17,
+            en0_index: 11,
+            awdl0_has_link_local: true,
+            en0_has_link_local: true,
+            in_app_bundle: true,
+            has_bluetooth_usage: true,
+            has_local_network_usage: true,
+            has_airdrop_bonjour: true,
+        });
+        assert_eq!(ready.platform, "ios");
+        assert_eq!(ready.layers.len(), 11);
+        assert_eq!(
+            ready.details.get("awdl0Index").map(String::as_str),
+            Some("16")
+        );
+        assert_eq!(
+            ready
+                .details
+                .get("hasBluetoothUsageDescription")
+                .map(String::as_str),
+            Some("true")
+        );
+        for stage in ["bleDiscovery", "bonjourDiscovery", "awdlParticipation"] {
+            let entry = ready.layers.iter().find(|l| l.stage == stage).unwrap();
+            assert_eq!(entry.availability, CapabilityAvailability::Available);
+        }
+
+        let misconfigured = ios_report_from_probe(IosRuntimeProbe {
+            awdl0_index: 16,
+            llw0_index: 0,
+            en0_index: 11,
+            awdl0_has_link_local: false,
+            en0_has_link_local: true,
+            in_app_bundle: true,
+            has_bluetooth_usage: false,
+            has_local_network_usage: true,
+            has_airdrop_bonjour: false,
+        });
+        let ble = misconfigured
+            .layers
+            .iter()
+            .find(|l| l.stage == "bleDiscovery")
+            .unwrap();
+        assert_eq!(
+            ble.availability,
+            CapabilityAvailability::RequiresConfiguration
+        );
+        assert!(ble.reason.contains("NSBluetoothAlwaysUsageDescription"));
+        for stage in ["bonjourDiscovery", "awdlParticipation"] {
+            let entry = misconfigured
+                .layers
+                .iter()
+                .find(|l| l.stage == stage)
+                .unwrap();
+            assert_eq!(
+                entry.availability,
+                CapabilityAvailability::RequiresConfiguration
+            );
+            assert!(entry.reason.contains("NSBonjourServices (_airdrop._tcp)"));
+        }
+
+        let sim = ios_report_from_probe(IosRuntimeProbe {
+            awdl0_index: 0,
+            llw0_index: 0,
+            en0_index: 1,
+            awdl0_has_link_local: false,
+            en0_has_link_local: false,
+            in_app_bundle: true,
+            has_bluetooth_usage: true,
+            has_local_network_usage: true,
+            has_airdrop_bonjour: true,
+        });
+        assert_eq!(
+            sim.layers
+                .iter()
+                .find(|l| l.stage == "bonjourDiscovery")
+                .unwrap()
+                .availability,
+            CapabilityAvailability::Available
+        );
+        let sim_awdl = sim
+            .layers
+            .iter()
+            .find(|l| l.stage == "awdlParticipation")
+            .unwrap();
+        assert_eq!(
+            sim_awdl.availability,
+            CapabilityAvailability::RequiresConfiguration
+        );
+        assert!(sim_awdl.reason.contains("awdl0Index=0"));
     }
 
     #[cfg(target_os = "linux")]
