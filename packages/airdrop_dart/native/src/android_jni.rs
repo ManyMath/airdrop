@@ -51,6 +51,12 @@ pub extern "system" fn Java_com_manymath_airdrop_AirdropAndroidBridge_nativeInit
     JNI_TRUE
 }
 
+fn clear_pending_exception(env: &JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 /// Optional scanner initialization for hosts that bundle btleplug's Java
 /// helper classes. BLE advertising does not depend on this entry point.
 #[no_mangle]
@@ -63,9 +69,7 @@ pub extern "system" fn Java_com_manymath_airdrop_AirdropAndroidBridge_nativeInit
         Err(e) => {
             // JNI class lookup failures leave a pending exception. Kotlin's
             // Boolean API must return false rather than unexpectedly throwing.
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_clear();
-            }
+            clear_pending_exception(&env);
             set_last_error(format!("btleplug android init: {e}"));
             JNI_FALSE
         }
@@ -88,9 +92,10 @@ impl AndroidBleAdvertiser {
         let env = vm
             .attach_current_thread()
             .map_err(|e| format!("attach Android JNI thread: {e}"))?;
-        let payload = env
-            .byte_array_from_slice(payload)
-            .map_err(|e| format!("create Android BLE payload: {e}"))?;
+        let payload = env.byte_array_from_slice(payload).map_err(|e| {
+            clear_pending_exception(&env);
+            format!("create Android BLE payload: {e}")
+        })?;
         let payload = JObject::from(payload);
         let id = env
             .call_static_method(
@@ -100,7 +105,10 @@ impl AndroidBleAdvertiser {
                 &[JValue::Object(payload)],
             )
             .and_then(|value| value.j())
-            .map_err(|e| format!("start Android BLE advertiser: {e}"))?;
+            .map_err(|e| {
+                clear_pending_exception(&env);
+                format!("start Android BLE advertiser: {e}")
+            })?;
         if id == 0 {
             return Err(take_bridge_error(&env, bridge));
         }
@@ -124,7 +132,10 @@ impl AndroidBleAdvertiser {
             &[JValue::Long(self.id)],
         )
         .and_then(|value| value.v())
-        .map_err(|e| format!("stop Android BLE advertiser: {e}"))
+        .map_err(|e| {
+            clear_pending_exception(&env);
+            format!("stop Android BLE advertiser: {e}")
+        })
     }
 }
 
@@ -138,6 +149,7 @@ fn take_bridge_error(env: &JNIEnv<'_>, bridge: &GlobalRef) -> String {
         )
         .and_then(|value| value.l());
     let Ok(message) = result else {
+        clear_pending_exception(env);
         return "Android BLE advertiser failed without an error message".to_string();
     };
     if message.is_null() {
@@ -145,5 +157,8 @@ fn take_bridge_error(env: &JNIEnv<'_>, bridge: &GlobalRef) -> String {
     }
     env.get_string(JString::from(message))
         .map(Into::into)
-        .unwrap_or_else(|e| format!("read Android BLE advertiser error: {e}"))
+        .unwrap_or_else(|e| {
+            clear_pending_exception(env);
+            format!("read Android BLE advertiser error: {e}")
+        })
 }

@@ -79,6 +79,22 @@ object AirdropAndroidBridge {
         return scannerInitialized
     }
 
+    /** Reports whether [init] succeeded and an application context is retained. */
+    @JvmStatic
+    fun isInitialized(): Boolean = loaded && applicationContext != null
+
+    /** Reports whether the optional btleplug scanner helpers initialized cleanly. */
+    @JvmStatic
+    fun isScannerInitialized(): Boolean = scannerInitialized
+
+    /** Reports whether Bluetooth is enabled and supports LE peripheral advertising. */
+    @JvmStatic
+    fun isBleWakeSupported(context: Context): Boolean {
+        val manager = context.getSystemService(BluetoothManager::class.java) ?: return false
+        val adapter = manager.adapter ?: return false
+        return adapter.isEnabled && adapter.isMultipleAdvertisementSupported
+    }
+
     /** Called from Rust through JNI. Returns zero and records an error on failure. */
     @JvmStatic
     fun startBleWakeAdvert(payload: ByteArray): Long {

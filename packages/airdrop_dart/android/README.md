@@ -32,7 +32,9 @@ BLE access is not turn-key in a pure Dart package. The Android host app must:
    it returns `false`. Before advertising only, call
    `AirdropAndroidBridge.init(applicationContext)` instead. `init` attempts the
    scanner setup for compatibility but reports core bridge readiness, so the
-   stricter `initScanner` result is the one scanner hosts should check.
+   stricter `initScanner` result is the one scanner hosts should check. You can
+   also inspect `isInitialized()`, `isScannerInitialized()`, and
+   `isBleWakeSupported(context)` at runtime before calling FFI operations.
 
 `startBleWakeAdvert` requires an enabled Bluetooth adapter that reports LE
 multiple-advertisement support. It emits the package's existing 20-byte AirDrop
