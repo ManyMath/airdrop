@@ -4,7 +4,7 @@ Cross-platform Dart/Flutter AirDrop & BLE Continuity SDK (`packages/airdrop_dart
 
 | Path | What it is |
 |---|---|
-| [`packages/airdrop_dart`](packages/airdrop_dart) | Pure Dart + Flutter SDK (`pub.dev` target `airdrop_dart`): BLE Continuity v1+v3 scanning & parsing, plus `owly-airdrop` mDNS browse, `/Discover`, `/Ask`, `/Upload`, and TLS receiver over FFI (`hook/build.dart`). |
+| [`packages/airdrop_dart`](packages/airdrop_dart) | Pure Dart + Flutter SDK (`pub.dev` package `airdrop`): BLE Continuity v1+v3 scanning & parsing, plus `owly-airdrop` mDNS browse, `/Discover`, `/Ask`, `/Upload`, and TLS receiver over FFI (`hook/build.dart`). |
 
 ## Building & Testing
 

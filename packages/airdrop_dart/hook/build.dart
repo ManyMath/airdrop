@@ -8,7 +8,7 @@ import 'package:native_toolchain_rust/native_toolchain_rust.dart';
 /// and bundles it as the code asset that `airdrop_ffi_bindings.dart` binds to.
 ///
 /// Prebuilt override lookup order:
-/// 1. `user_defines` (`hooks.user_defines.airdrop_dart.prebuilt_lib` in pubspec.yaml)
+/// 1. `user_defines` (`hooks.user_defines.airdrop.prebuilt_lib` in pubspec.yaml)
 /// 2. `.dart_tool/prebuilt/<os>_<arch>/<lib>` under the package or workspace root
 /// Source build through `native_toolchain_rust`.
 void main(List<String> args) async {

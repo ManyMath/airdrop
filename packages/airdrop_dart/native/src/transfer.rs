@@ -650,7 +650,7 @@ async fn discover_awdl_route_peers(
     // snapshots are sampled frequently, and rebuilding rustls state for every
     // peer on every pass is both wasteful and gives one browse many SenderIDs.
     let sender = Arc::new(
-        Sender::new(SenderConfig::new("airdrop_dart", next_service_id()?))
+        Sender::new(SenderConfig::new("airdrop", next_service_id()?))
             .map_err(|e| format!("sender init: {e}"))?,
     );
     let deadline = tokio::time::Instant::now() + timeout;
@@ -953,7 +953,7 @@ pub unsafe extern "C" fn airdrop_discover_peer(
         let target = parse_target_v6(addr_v6, scope_id, port)?;
         let rt = shared_rt()?;
         rt.block_on(async move {
-            let sender = Sender::new(SenderConfig::new("airdrop_dart", next_service_id()?))
+            let sender = Sender::new(SenderConfig::new("airdrop", next_service_id()?))
                 .map_err(|e| format!("sender init: {e}"))?;
             match sender
                 .discover(target)
@@ -1492,7 +1492,7 @@ mod tests {
         let tmp_recv = tempfile::tempdir().unwrap();
         let tmp_send = tempfile::tempdir().unwrap();
         let file_path = tmp_send.path().join("hello.txt");
-        let payload = b"hello from airdrop_dart over owly-airdrop";
+        let payload = b"hello from airdrop over owly-airdrop";
         std::fs::write(&file_path, payload).unwrap();
 
         let bind = CString::new("::1").unwrap();

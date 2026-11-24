@@ -2,10 +2,10 @@
 
 ## 0.0.1
 
-The first release of `airdrop_dart` brings Apple Continuity discovery and
-AirDrop transfer into one Dart and Flutter package. Its public API stays pure
-Dart; native Bluetooth, peer-to-peer discovery, TLS, and HTTP support are
-compiled and bundled automatically by Dart build hooks.
+The first release of `airdrop` brings Apple Continuity discovery and AirDrop
+transfer into one Dart and Flutter package. Its public API stays pure Dart;
+native Bluetooth, peer-to-peer discovery, TLS, and HTTP support are compiled
+and bundled automatically by Dart build hooks.
 
 ### Package at a glance
 

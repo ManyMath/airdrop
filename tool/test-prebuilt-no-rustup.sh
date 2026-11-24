@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify that airdrop_dart can run its complete test suite from a prebuilt
+# Verify that airdrop can run its complete test suite from a prebuilt
 # native library without invoking rustup.
 set -euo pipefail
 

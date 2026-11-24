@@ -5,7 +5,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:airdrop_dart/airdrop_dart.dart';
+import 'package:airdrop/airdrop.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -67,10 +67,10 @@ void main() {
   );
 
   test('full loopback Discover -> Ask -> Upload via owly-airdrop FFI', () async {
-    final recvDir = await Directory.systemTemp.createTemp('airdrop_dart_recv_');
-    final sendDir = await Directory.systemTemp.createTemp('airdrop_dart_send_');
+    final recvDir = await Directory.systemTemp.createTemp('airdrop_recv_');
+    final sendDir = await Directory.systemTemp.createTemp('airdrop_send_');
     final sampleFile = File('${sendDir.path}/sample.txt');
-    const contents = 'Hello from airdrop_dart over owly-airdrop!';
+    const contents = 'Hello from airdrop over owly-airdrop!';
     await sampleFile.writeAsString(contents);
 
     final receiver = await AirdropReceiver.start(
@@ -126,10 +126,10 @@ void main() {
     'interactive ASK-3 accept, decline, URL share, and streaming sendFiles progress',
     () async {
       final recvDir = await Directory.systemTemp.createTemp(
-        'airdrop_dart_ask3_recv_',
+        'airdrop_ask3_recv_',
       );
       final sendDir = await Directory.systemTemp.createTemp(
-        'airdrop_dart_ask3_send_',
+        'airdrop_ask3_send_',
       );
       final binFile = File('${sendDir.path}/streamed.bin');
       final binBytes = List<int>.filled(32 * 1024, 0x42);

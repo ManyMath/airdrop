@@ -11,7 +11,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:airdrop_dart/airdrop_dart.dart';
+import 'package:airdrop/airdrop.dart';
 
 Future<void> main(List<String> args) async {
   if (args.length >= 4 && args.first == 'receive') {

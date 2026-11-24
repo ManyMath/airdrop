@@ -1,4 +1,4 @@
-# airdrop_dart
+# airdrop
 
 BLE scanning, Apple Continuity parsing, BLE wake advertising, Bonjour P2P/AWDL discovery, and AirDrop discovery/transfer for Dart and Flutter. Pure Dart with no Flutter dependency, so it works in CLI tools as well as Flutter apps.
 
@@ -7,7 +7,7 @@ The native side (`native/`, crate `airdrop_cli`) combines [btleplug](https://cra
 ```dart
 import 'dart:typed_data';
 
-import 'package:airdrop_dart/airdrop_dart.dart';
+import 'package:airdrop/airdrop.dart';
 
 // 1. BLE Continuity discovery (Apple TLV 0x02, 0x05, 0x07, 0x0F, 0x10)
 await Airdrop.startScan();
@@ -77,12 +77,12 @@ same-host UI suppression as a wire-protocol failure.
 ## Building
 
 - `hook/build.dart` runs under `dart run`, `dart test`, `dart build`, and Flutter builds automatically; you never run Cargo manually.
-- To bypass Cargo, put `libairdrop_cli.{so,dylib,dll}` at `.dart_tool/prebuilt/<os>_<arch>/` in the package or workspace root. For a durable project configuration, set `hooks.user_defines.airdrop_dart.prebuilt_lib` in the app's `pubspec.yaml` (the workspace-root pubspec for a Dart pub workspace):
+- To bypass Cargo, put `libairdrop_cli.{so,dylib,dll}` at `.dart_tool/prebuilt/<os>_<arch>/` in the package or workspace root. For a durable project configuration, set `hooks.user_defines.airdrop.prebuilt_lib` in the app's `pubspec.yaml` (the workspace-root pubspec for a Dart pub workspace):
 
   ```yaml
   hooks:
     user_defines:
-      airdrop_dart:
+      airdrop:
         prebuilt_lib: native/linux-arm64/libairdrop_cli.so
   ```
 

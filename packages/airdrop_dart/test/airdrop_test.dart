@@ -4,7 +4,7 @@ library;
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:airdrop_dart/airdrop_dart.dart';
+import 'package:airdrop/airdrop.dart';
 import 'package:test/test.dart';
 
 class _FakeBackend extends AirdropBackend {

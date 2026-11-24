@@ -11,7 +11,7 @@
 
 import 'dart:typed_data';
 
-import 'package:airdrop_dart/airdrop_dart.dart';
+import 'package:airdrop/airdrop.dart';
 
 Future<void> main(List<String> args) async {
   final backend = Airdrop.backend;

@@ -3,8 +3,8 @@ library;
 
 import 'dart:ffi';
 
-import 'package:airdrop_dart/airdrop_dart.dart';
-import 'package:airdrop_dart/src/backends/native/airdrop_ffi_bindings.dart';
+import 'package:airdrop/airdrop.dart';
+import 'package:airdrop/src/backends/native/airdrop_ffi_bindings.dart';
 import 'package:ffi/ffi.dart';
 import 'package:test/test.dart';
 
