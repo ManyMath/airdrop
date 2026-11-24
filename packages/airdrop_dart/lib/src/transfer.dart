@@ -162,6 +162,10 @@ abstract class AirdropSendTask {
 }
 
 /// Running Apple AirDrop v3 BLE wake advertiser (`0x004C`, `0x05`).
+///
+/// Android hosts require the Kotlin bridge and Bluetooth permissions described
+/// in `android/README.md`. The Android implementation emits only the BLE
+/// discovery/wake signal; it does not provide an AWDL transfer transport.
 abstract class AirdropBleAdvertiser {
   Future<void> stop();
 }
@@ -387,8 +391,9 @@ class AirdropTransfer {
 
   /// Starts advertising an Apple AirDrop v3 BLE Continuity wake beacon (`0x004C`, `0x05`).
   ///
-  /// Supported natively on Linux (BlueZ `org.bluez.LEAdvertisingManager1`, connectable
-  /// peripheral) and Windows (WinRT `BluetoothLEAdvertisementPublisher`, `ADV_NONCONN_IND`).
+  /// Supported natively on Android (`BluetoothLeAdvertiser`), Linux (BlueZ
+  /// `org.bluez.LEAdvertisingManager1`, connectable peripheral), and Windows
+  /// (WinRT `BluetoothLEAdvertisementPublisher`, `ADV_NONCONN_IND`).
   static Future<AirdropBleAdvertiser> startBleWakeAdvert({
     required Uint8List tag,
     List<Uint8List> hashes = const [],

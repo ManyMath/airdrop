@@ -2,7 +2,7 @@
 
 BLE scanning, Apple Continuity parsing, BLE wake advertising, Bonjour P2P/AWDL discovery, and AirDrop discovery/transfer for Dart and Flutter. Pure Dart with no Flutter dependency, so it works in CLI tools as well as Flutter apps.
 
-The native side (`native/`, crate `airdrop_cli`) combines [btleplug](https://crates.io/crates/btleplug) (cross-platform BLE scanning), [owly-airdrop](https://crates.io/crates/owly-airdrop) (MIT, `t4t5/owly` — AirDrop TLS/HTTPS `/Discover`, `/Ask`, `/Upload`, DVZip/gzip CPIO extraction, and `_airdrop._tcp` mDNS), Linux BlueZ D-Bus / Windows WinRT BLE wake advertising, and macOS `libSystem` Bonjour P2P/AWDL discovery. A Dart build hook compiles and bundles it whenever you run, test, or build, so Flutter apps depend on this package directly without a plugin wrapper.
+The native side (`native/`, crate `airdrop_cli`) combines [btleplug](https://crates.io/crates/btleplug) (cross-platform BLE scanning), [owly-airdrop](https://crates.io/crates/owly-airdrop) (MIT, `t4t5/owly` — AirDrop TLS/HTTPS `/Discover`, `/Ask`, `/Upload`, DVZip/gzip CPIO extraction, and `_airdrop._tcp` mDNS), Linux BlueZ D-Bus / Windows WinRT / Android framework BLE wake advertising, and macOS `libSystem` Bonjour P2P/AWDL discovery. A Dart build hook compiles and bundles it whenever you run, test, or build, so Flutter apps depend on this package directly without a plugin wrapper.
 
 ```dart
 import 'dart:typed_data';
@@ -17,7 +17,8 @@ for (final device in await Airdrop.getDevices()) {
 }
 await Airdrop.stopScan();
 
-// 2. Wake nearby Apple devices (Linux BlueZ / Windows WinRT) & browse P2P/AWDL
+// 2. Wake nearby Apple devices (Linux / Windows / configured Android host)
+//    and browse P2P/AWDL where the host has that network transport.
 final adv = await AirdropTransfer.startBleWakeAdvert(tag: Uint8List.fromList([0x4d, 0x4d, 0x01]));
 final peers = await AirdropTransfer.browseP2p();
 await adv.stop();
@@ -39,11 +40,11 @@ await for (final event in recv.eventsStream()) {
 ## What it does today
 
 - **Event-driven BLE discovery (`Airdrop` + `ContinuityMessage` + `BleDevice`):** Subscribes to `btleplug` `central.events()` across BlueZ/D-Bus (Linux), CoreBluetooth (macOS/iOS), WinRT (Windows), and Android with the required host JNI integration, and decodes Apple Continuity records (`AirDrop` v1/v3 `0x05`, `Nearby Info` `0x10`, `Proximity Pairing` `0x07`, `Nearby Action` `0x0F`, `iBeacon` `0x02`) plus SHA-256 contact hash matching (`computeEmailHash`, `computePhoneHash`, `matchesEmail`, `matchesPhone`).
-- **BLE wake advertising (`AirdropTransfer.startBleWakeAdvert`):** Broadcasts Apple `0x004C` AirDrop v3 wake beacons natively on Linux (BlueZ `org.bluez.LEAdvertisingManager1`, connectable peripheral at 100 ms intervals per `BLE-5`) and Windows (WinRT `BluetoothLEAdvertisementPublisher`; note WinRT restricts advertisements to non-connectable `ADV_NONCONN_IND`).
+- **BLE wake advertising (`AirdropTransfer.startBleWakeAdvert`):** Broadcasts Apple `0x004C` AirDrop v3 wake beacons natively on Linux (BlueZ `org.bluez.LEAdvertisingManager1`, connectable peripheral at 100 ms intervals per `BLE-5`), Windows (WinRT `BluetoothLEAdvertisementPublisher`; note WinRT restricts advertisements to non-connectable `ADV_NONCONN_IND`), and Android (`BluetoothLeAdvertiser`, connectable low-latency legacy advertising, with the required [host integration](android/README.md)). On Android this is discovery/wake signaling only: it does not provide Apple's AWDL transport or by itself make Android an AirDrop sender or receiver.
 - **Rootless Apple (macOS & iOS/iPadOS) P2P/AWDL discovery, registration & transfer (`AirdropTransfer.browseP2p`, `AirdropReceiver.start`):** Binds directly to Darwin `libSystem` (`DNSServiceBrowse`/`Resolve`/`GetAddrInfo`/`Register`) with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL` and relays `awdl*`/`llw*` sockets with `SO_RECV_ANYIF` (`0x1104`), activating `awdl0` without root privileges or private Apple portal entitlements. Discovery also probes reachable native AWDL peer routes directly on port 8770 when an Apple receiver is present without resolvable AirDrop mDNS, matching current Owly's DISC-5 behavior. Linux browses `awdl0` supplied by Owly.
 - **Linux Avahi D-Bus mDNS coexistence:** When `avahi-daemon` is running on Linux, `_airdrop._tcp` registration and browsing automatically use `org.freedesktop.Avahi` over system D-Bus to avoid `:5353` socket contention, falling back to `owly-airdrop` mDNS otherwise.
 - **AirDrop HTTPS / mDNS (`AirdropTransfer` + `AirdropReceiver`):** Supports interactive `ASK-3` accept/decline (`autoAccept: false`, `accept(id)`, `decline(id)`, `eventsStream`), URL sharing (`sendUrls`), cancellable streaming progress file sends (`startSendFiles` -> `AirdropSendTask`), `interfaceScopeId` (Unix & Windows), and `interfaceLinkLocalIpv6`.
-- **Web (`WebBleBackend`):** On browsers supporting passive `navigator.bluetooth.requestLEScan()` (`chrome://flags/#enable-experimental-web-platform-features`), `Airdrop.backend` selects `WebBleBackend` (`priority: 50`) for Apple `0x004C` Continuity scanning, falling back to `SilentBackend` otherwise. Exposes full pure-Dart Continuity decoding and `buildBleAdvertV3`/`encodeBleAdvertV3`; native `AirdropTransfer` network operations throw `UnsupportedError`. (Note: macOS CoreBluetooth `CBPeripheralManager` strips custom `0x004C` manufacturer data, so native BLE wake advertising supports Linux BlueZ and Windows WinRT only.)
+- **Web (`WebBleBackend`):** On browsers supporting passive `navigator.bluetooth.requestLEScan()` (`chrome://flags/#enable-experimental-web-platform-features`), `Airdrop.backend` selects `WebBleBackend` (`priority: 50`) for Apple `0x004C` Continuity scanning, falling back to `SilentBackend` otherwise. Exposes full pure-Dart Continuity decoding and `buildBleAdvertV3`/`encodeBleAdvertV3`; native `AirdropTransfer` network operations throw `UnsupportedError`. (Note: macOS CoreBluetooth `CBPeripheralManager` strips custom `0x004C` manufacturer data, so native BLE wake advertising is unavailable there.)
 
 ### Apple OS interoperability
 
@@ -67,7 +68,9 @@ distinct Owly/AWDL host or the custom receiver for receiver interoperability.
 - Dart 3.10 or newer. Flutter 3.38 or newer for Flutter apps.
 - Linux: `libdbus-1-dev` (or `dbus-devel` on Fedora) when building from source, plus `avahi-daemon` (optional) and BlueZ for BLE.
 - Android: NDK 27 or newer. FFI + TLS transfer builds natively; BLE scanning
-  additionally requires the explicit [Android host setup](android/README.md).
+  and wake advertising additionally require the explicit
+  [Android host setup](android/README.md), including runtime Bluetooth
+  permissions on API 31+.
 - Apple: Xcode. Host apps using Bluetooth or AWDL/Bonjour on macOS, iOS, and iPadOS must declare
   `NSBluetoothAlwaysUsageDescription`, `NSLocalNetworkUsageDescription`, and
   `NSBonjourServices` containing `_airdrop._tcp` in the **root `<dict>`** of `Info.plist` (not nested inside

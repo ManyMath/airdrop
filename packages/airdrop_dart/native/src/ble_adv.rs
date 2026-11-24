@@ -4,6 +4,8 @@
 //!   advertising `Type = "peripheral"` (connectable) with 100 ms intervals (`BLE-5`).
 //! - Windows: WinRT `BluetoothLEAdvertisementPublisher` (`windows`), broadcasting
 //!   manufacturer data `0x004C` (`ADV_NONCONN_IND`, non-connectable per WinRT limits).
+//! - Android: delegates to the host-bundled `AirdropAndroidBridge`, using
+//!   `BluetoothLeAdvertiser` in connectable low-latency legacy mode.
 //! - macOS / other targets: returns a clear error (macOS should use Bonjour P2P/AWDL
 //!   or CoreBluetooth peripheral manager in app bundles).
 
@@ -52,7 +54,9 @@ pub struct AirdropBleAdvertiserHandle {
     inner: linux::LinuxAdvertiser,
     #[cfg(windows)]
     inner: win::WinAdvertiser,
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "android")]
+    inner: crate::android_jni::AndroidBleAdvertiser,
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     _unused: (),
 }
 
@@ -70,11 +74,17 @@ impl AirdropBleAdvertiserHandle {
                 inner: win::WinAdvertiser::start(&payload)?,
             })
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "android")]
+        {
+            Ok(Self {
+                inner: crate::android_jni::AndroidBleAdvertiser::start(&payload)?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
         {
             let _ = payload;
             Err(
-                "BLE wake advertising is only supported on Linux (BlueZ) and Windows (WinRT)"
+                "BLE wake advertising is only supported on Android, Linux (BlueZ), and Windows (WinRT)"
                     .to_string(),
             )
         }
@@ -85,6 +95,10 @@ impl AirdropBleAdvertiserHandle {
         self.inner.stop();
         #[cfg(windows)]
         self.inner.stop();
+        #[cfg(target_os = "android")]
+        if let Err(e) = self.inner.stop() {
+            set_last_error(e);
+        }
     }
 }
 
