@@ -40,28 +40,26 @@ await for (final event in recv.eventsStream()) {
 
 - **Event-driven BLE discovery (`Airdrop` + `ContinuityMessage` + `BleDevice`):** Subscribes to `btleplug` `central.events()` across BlueZ/D-Bus (Linux), CoreBluetooth (macOS/iOS), WinRT (Windows), and Android with the required host JNI integration, and decodes Apple Continuity records (`AirDrop` v1/v3 `0x05`, `Nearby Info` `0x10`, `Proximity Pairing` `0x07`, `Nearby Action` `0x0F`, `iBeacon` `0x02`) plus SHA-256 contact hash matching (`computeEmailHash`, `computePhoneHash`, `matchesEmail`, `matchesPhone`).
 - **BLE wake advertising (`AirdropTransfer.startBleWakeAdvert`):** Broadcasts Apple `0x004C` AirDrop v3 wake beacons natively on Linux (BlueZ `org.bluez.LEAdvertisingManager1`, connectable peripheral at 100 ms intervals per `BLE-5`) and Windows (WinRT `BluetoothLEAdvertisementPublisher`; note WinRT restricts advertisements to non-connectable `ADV_NONCONN_IND`).
-- **Rootless macOS P2P/AWDL discovery & registration (`AirdropTransfer.browseP2p`, `AirdropReceiver.start`):** Binds directly to macOS `libSystem` (`DNSServiceBrowse`/`Resolve`/`GetAddrInfo`/`Register`) with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL`, activating `awdl0` without root privileges. Discovery also probes reachable native AWDL peer routes directly on port 8770 when an Apple receiver is present without resolvable AirDrop mDNS, matching current Owly's DISC-5 behavior. Linux browses `awdl0` supplied by Owly.
+- **Rootless Apple (macOS & iOS/iPadOS) P2P/AWDL discovery, registration & transfer (`AirdropTransfer.browseP2p`, `AirdropReceiver.start`):** Binds directly to Darwin `libSystem` (`DNSServiceBrowse`/`Resolve`/`GetAddrInfo`/`Register`) with `kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL` and relays `awdl*`/`llw*` sockets with `SO_RECV_ANYIF` (`0x1104`), activating `awdl0` without root privileges or private Apple portal entitlements. Discovery also probes reachable native AWDL peer routes directly on port 8770 when an Apple receiver is present without resolvable AirDrop mDNS, matching current Owly's DISC-5 behavior. Linux browses `awdl0` supplied by Owly.
 - **Linux Avahi D-Bus mDNS coexistence:** When `avahi-daemon` is running on Linux, `_airdrop._tcp` registration and browsing automatically use `org.freedesktop.Avahi` over system D-Bus to avoid `:5353` socket contention, falling back to `owly-airdrop` mDNS otherwise.
 - **AirDrop HTTPS / mDNS (`AirdropTransfer` + `AirdropReceiver`):** Supports interactive `ASK-3` accept/decline (`autoAccept: false`, `accept(id)`, `decline(id)`, `eventsStream`), URL sharing (`sendUrls`), cancellable streaming progress file sends (`startSendFiles` -> `AirdropSendTask`), `interfaceScopeId` (Unix & Windows), and `interfaceLinkLocalIpv6`.
 - **Web (`WebBleBackend`):** On browsers supporting passive `navigator.bluetooth.requestLEScan()` (`chrome://flags/#enable-experimental-web-platform-features`), `Airdrop.backend` selects `WebBleBackend` (`priority: 50`) for Apple `0x004C` Continuity scanning, falling back to `SilentBackend` otherwise. Exposes full pure-Dart Continuity decoding and `buildBleAdvertV3`/`encodeBleAdvertV3`; native `AirdropTransfer` network operations throw `UnsupportedError`. (Note: macOS CoreBluetooth `CBPeripheralManager` strips custom `0x004C` manufacturer data, so native BLE wake advertising supports Linux BlueZ and Windows WinRT only.)
 
-### Apple OS interoperability status
+### Apple OS interoperability
 
 The transfer implementation uses the `_airdrop._tcp` Bonjour + HTTPS protocol
-provided by `owly-airdrop`. Loopback and non-Apple host transfers are covered by
-tests. A physical iPhone running iOS 27.2.1 was visible through BLE and as a
-native AWDL route even when it did not publish resolvable AirDrop mDNS. The
-direct DISC-5 fallback handles the missing-DNS-SD part once the receiver is
-awake and serving port 8770. A standalone macOS process still cannot emit the
-Apple `0x004c` manufacturer advertisement through CoreBluetooth, so waking an
-idle iPhone may require an Apple AirDrop browser on the same Mac. Physical
-iPhone-to-Linux receiving is verified on a tested Owly `awdl0`: Linux
-receiver registration uses Owly's repeated AWDL mDNS bursts rather than
-ordinary Avahi announcements, and iOS 27.2.1 completed discovery and transfer
-to `DartIntegrationReceiver`. A second custom receiver on a Mac's existing
-Apple AWDL identity was not shown separately by the same iPhone; use a distinct
-Owly/AWDL host for receiver interoperability tests rather than treating that
-same-host UI suppression as a wire-protocol failure.
+provided by `owly-airdrop`. When an Apple receiver does not publish resolvable
+AirDrop mDNS, direct DISC-5 discovery probes its AWDL route on port 8770 after
+the receiver is awake. Unentitled iOS apps do not receive Apple `0x004C`
+Continuity payloads, and macOS and iOS `CBPeripheralManager` cannot emit raw
+`0x004C` manufacturer advertisements. Waking an idle iOS system receiver
+therefore requires Apple's built-in AirDrop browser or BLE wake advertising
+from another supported host.
+
+Linux receiver registration uses Owly's repeated AWDL mDNS bursts rather than
+ordinary Avahi announcements. A second custom receiver on a Mac's existing
+Apple AWDL identity may not appear separately in the iPhone system UI; use a
+distinct Owly/AWDL host or the custom receiver for receiver interoperability.
 
 ## Requirements
 
@@ -76,7 +74,12 @@ same-host UI suppression as a wire-protocol failure.
   `UIApplicationSceneManifest`, or iOS TCC blocks Bonjour P2P and CoreBluetooth aborts with `SIGABRT`;
   `Scanner::new()` also rejects missing top-level `NSBluetoothAlwaysUsageDescription` before initializing
   `CBCentralManager`); sandboxed macOS apps also need the
-  Bluetooth and outgoing/incoming network entitlements appropriate to their use. Note that Apple restricts access to the native `com.apple.developer.networking.awdl` / Apple-private AirDrop sheets to Apple entitlements, so unentitled iOS apps can use BLE Continuity, Bonjour P2P (`SO_RECV_ANYIF`), and AirDrop TLS where the kernel permits, with route sysctl gracefully returning empty when sandboxed.
+  Bluetooth and outgoing/incoming network entitlements appropriate to their use. Standard automatic
+  developer signing plus those root `Info.plist` keys are sufficient for programmatic Bonjour P2P and
+  `SO_RECV_ANYIF` transfers on physical iOS/iPadOS; Apple reserves
+  `com.apple.developer.networking.awdl`, the native system AirDrop share sheet UI, and raw `0x004C` BLE
+  peripheral advertising for Apple-entitled system apps, and sandboxed iOS route sysctl enumeration
+  gracefully returns empty.
 
 ## Building
 
