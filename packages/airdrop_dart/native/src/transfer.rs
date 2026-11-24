@@ -827,8 +827,109 @@ fn send_payload_blocking(
     })
 }
 
-/// Resolve a network interface name (e.g. `"awdl0"`, `"lo"`, `"en0"`) to its
-/// numeric IPv6 scope ID (`if_nametoindex`), returning `0` on failure.
+#[cfg(windows)]
+fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 1024 && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+#[cfg(windows)]
+fn windows_interface_scope_id(name: &str) -> u32 {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        if_nametoindex, ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut luid = NET_LUID_LH::default();
+    if unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) } == NO_ERROR {
+        let mut index = 0u32;
+        if unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } == NO_ERROR && index != 0 {
+            return index;
+        }
+    }
+    CString::new(name)
+        .map(|c| unsafe { if_nametoindex(c.as_ptr().cast()) })
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn windows_interface_ipv6_link_local(name: &str) -> Result<String, String> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024u32;
+    let mut buf = Vec::<u8>::new();
+    for _ in 0..4 {
+        buf.resize(size as usize, 0);
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET6),
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == NO_ERROR {
+            let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            while !cur.is_null() {
+                let adapter = unsafe { &*cur };
+                let friendly_match = wide_ptr_to_string(adapter.FriendlyName)
+                    .is_some_and(|friendly| friendly == name);
+                let adapter_name_match = !adapter.AdapterName.is_null()
+                    && unsafe { CStr::from_ptr(adapter.AdapterName.cast()) }.to_string_lossy()
+                        == name;
+                if friendly_match || adapter_name_match {
+                    let mut uc = adapter.FirstUnicastAddress;
+                    while !uc.is_null() {
+                        let unicast = unsafe { &*uc };
+                        if !unicast.Address.lpSockaddr.is_null()
+                            && unicast.Address.iSockaddrLength as usize >= size_of::<SOCKADDR_IN6>()
+                            && unsafe { (*unicast.Address.lpSockaddr).sa_family } == AF_INET6
+                        {
+                            let sin6 = unsafe {
+                                std::ptr::read_unaligned(
+                                    unicast.Address.lpSockaddr.cast::<SOCKADDR_IN6>(),
+                                )
+                            };
+                            let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
+                            if ip.is_unicast_link_local() {
+                                return Ok(ip.to_string());
+                            }
+                        }
+                        uc = unicast.Next;
+                    }
+                    return Err(format!("no IPv6 link-local address on {name}"));
+                }
+                cur = adapter.Next;
+            }
+            return Err(format!("network adapter not found: {name}"));
+        }
+        if rc != ERROR_BUFFER_OVERFLOW {
+            return Err(format!("GetAdaptersAddresses failed with error {rc}"));
+        }
+    }
+    Err("GetAdaptersAddresses exceeded retry limit".to_string())
+}
+
+/// Resolve a network interface name (e.g. `"awdl0"`, `"lo"`, `"en0"`, or a
+/// Windows friendly adapter alias such as `"Wi-Fi"`) to its numeric IPv6
+/// scope ID, returning `0` on failure.
 ///
 /// # Safety
 ///
@@ -839,20 +940,20 @@ pub unsafe extern "C" fn airdrop_interface_scope_id(ifname: *const c_char) -> u3
         let Ok(name) = read_c_str(ifname, "ifname") else {
             return 0;
         };
-        let Ok(c) = CString::new(name) else {
-            return 0;
-        };
         #[cfg(unix)]
         {
+            let Ok(c) = CString::new(name) else {
+                return 0;
+            };
             libc::if_nametoindex(c.as_ptr())
         }
         #[cfg(windows)]
         {
-            windows_sys::Win32::NetworkManagement::IpHelper::if_nametoindex(c.as_ptr().cast())
+            windows_interface_scope_id(&name)
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = c;
+            let _ = name;
             0
         }
     }))
@@ -908,10 +1009,14 @@ pub unsafe extern "C" fn airdrop_interface_ipv6_link_local(ifname: *const c_char
             }
             Err(format!("no IPv6 link-local address on {name}"))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            windows_interface_ipv6_link_local(&name)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(format!(
-                "interface link-local lookup is only implemented on Unix (requested {name})"
+                "interface link-local lookup is unsupported on this platform (requested {name})"
             ))
         }
     }));
@@ -1722,6 +1827,64 @@ mod tests {
         {
             let lo = CString::new("lo").unwrap();
             assert_ne!(unsafe { airdrop_interface_scope_id(lo.as_ptr()) }, 0);
+        }
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+            use windows_sys::Win32::NetworkManagement::IpHelper::{
+                GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+            };
+            use windows_sys::Win32::Networking::WinSock::AF_INET6;
+
+            let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+            let mut size = 16 * 1024u32;
+            let mut buf = vec![0u8; size as usize];
+            let mut rc = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_INET6),
+                    flags,
+                    std::ptr::null(),
+                    buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                    &mut size,
+                )
+            };
+            if rc == ERROR_BUFFER_OVERFLOW {
+                buf.resize(size as usize, 0);
+                rc = unsafe {
+                    GetAdaptersAddresses(
+                        u32::from(AF_INET6),
+                        flags,
+                        std::ptr::null(),
+                        buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                        &mut size,
+                    )
+                };
+            }
+            assert_eq!(rc, NO_ERROR);
+            let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            let mut checked_any = false;
+            while !cur.is_null() {
+                let adapter = unsafe { &*cur };
+                if let Some(friendly) = wide_ptr_to_string(adapter.FriendlyName) {
+                    if !friendly.is_empty() && adapter.Ipv6IfIndex != 0 {
+                        let c_friendly = CString::new(friendly.as_str()).unwrap();
+                        let scope = unsafe { airdrop_interface_scope_id(c_friendly.as_ptr()) };
+                        assert_eq!(scope, adapter.Ipv6IfIndex);
+                        checked_any = true;
+                        let ll = unsafe { airdrop_interface_ipv6_link_local(c_friendly.as_ptr()) };
+                        if !ll.is_null() {
+                            let s = unsafe { CStr::from_ptr(ll) }.to_str().unwrap().to_string();
+                            unsafe { airdrop_string_free(ll) };
+                            let parsed: Ipv6Addr = s.parse().unwrap();
+                            assert!(parsed.is_unicast_link_local());
+                        }
+                    }
+                }
+                cur = adapter.Next;
+            }
+            assert!(checked_any, "expected at least one IPv6 Windows adapter");
         }
     }
 
