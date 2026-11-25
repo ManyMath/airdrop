@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.2
+
+- **Darwin (`macOS` and `iOS`/`iPadOS`):** Enabled `SO_RECV_ANYIF` (`0x1104`) AWDL socket relaying (`darwin_awdl`), shared `awdl_peers_apple` / `bonjour_apple` P2P discovery and registration, sandbox route-lookup fallback on `iOS`/`iPadOS`, and pre-`CBCentralManager` `CoreFoundation` `Info.plist` validation for `NSBluetoothAlwaysUsageDescription`.
+- **Linux Owly integration:** Added `AirdropTransfer.owlyStatus` (`AirdropOwlyStatus`, `AirdropOwlyPeer`), `owlyd` D-Bus state and peer inspection, dynamic AirDrop service-port resolution from AWDL Service Response TLV type 2, merged mDNS + direct AWDL discovery, and ephemeral BLE wake advertising during Linux P2P browsing.
+- **Android bridge & OTG support:** Added zero-dependency `AirdropAndroidBridge` framework `BluetoothLeScanner` Continuity scanning (including BLE 5 extended adverts and `0x05` hold across interleaved Continuity frames), connectable `BluetoothLeAdvertiser` AirDrop v3 (`0x004C`, `0x05`) wake advertising, JNI exception/readiness handling, and `UsbManager` permission + detached file-descriptor handoff for external USB OTG radios.
+- **Windows networking:** Added friendly adapter-name resolution (`ConvertInterfaceAliasToLuid` / `ConvertInterfaceLuidToIndex`) to `interfaceScopeId` and `GetAdaptersAddresses` `fe80::/10` lookup to `interfaceLinkLocalIpv6`.
+- **Runtime capability probing:** Added 11-stage `AirdropCapabilities.probe` (`AirdropCapabilityReport`, `AirdropCapabilityStage`, `AirdropUsbDongle`) covering Linux (sysfs/BlueZ/`owlyd`), macOS, iOS/iPadOS (`CFBundle` + interface probe), Android (Bionic/JNI/OTG probe), Windows (`CM_DRP_SERVICE` / WinUSB check), and Web.
+- **Protocol and archive hardening:** Added clean mid-`/Ask` withdrawal handling (`withdrawn`), prompt timeout enforcement, DVZip/gzip archive size/entry limits, path-traversal/symlink/duplicate-entry rejection, and malformed request isolation.
+
 ## 0.0.1
 
 The first release of `airdrop` brings Apple Continuity discovery and AirDrop
@@ -53,17 +62,3 @@ runtime. Cryptography and asynchronous dependencies include the available
 security updates for this release. Native libraries may be built from source or
 supplied explicitly as target-scoped prebuilt assets; the package never falls
 back to an ambiguous unscoped binary.
-
-### Interoperability
-
-The release includes loopback coverage and bounded host-to-host tooling for
-Linux, macOS, and Windows. Physical-device testing also verified a complete
-iPhone-to-Linux transfer over an Owly-provided `awdl0`: the phone discovered
-the Dart receiver and completed `/Discover`, `/Ask`, and `/Upload`, delivering
-a hash-verified JPEG.
-
-One Apple-platform boundary remains: public macOS CoreBluetooth APIs strip the
-custom Apple manufacturer data needed to wake an idle iPhone. Bonjour and
-direct AWDL discovery can find an already-awake peer, but a standalone Dart
-process cannot supply that private wake behavior. This is a wake-advertisement
-limitation, not a different AirDrop wire protocol.

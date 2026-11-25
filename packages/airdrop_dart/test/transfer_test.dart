@@ -217,13 +217,13 @@ void main() {
           address: '::1',
           port: receiver.port,
           senderName: 'UrlSender',
-          urls: ['https://git.manymath.com/sneurlax/airdrop'],
+          urls: ['https://github.com/ManyMath/airdrop'],
         );
         expect(urlResult.status, AirdropSendStatus.delivered);
         await urlReceived.future.timeout(const Duration(seconds: 5));
         expect(
           seenUrls.any(
-            (e) => e.urls.contains('https://git.manymath.com/sneurlax/airdrop'),
+            (e) => e.urls.contains('https://github.com/ManyMath/airdrop'),
           ),
           isTrue,
         );

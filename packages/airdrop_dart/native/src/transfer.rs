@@ -2092,7 +2092,7 @@ mod tests {
         assert_eq!(decline_poll["status"], "declined");
 
         // 3. URL share (needs receiver response thread while blocking send_urls waits)
-        let urls_json = CString::new(r#"["https://git.manymath.com/sneurlax/airdrop"]"#).unwrap();
+        let urls_json = CString::new(r#"["https://github.com/ManyMath/airdrop"]"#).unwrap();
         let recv_addr = recv as usize;
         let respond_thread = std::thread::spawn(move || {
             let r_ptr = recv_addr as *mut AirdropReceiverHandle;

@@ -1,10 +1,10 @@
 [package]
 name = "airdrop_cli"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 description = "Native BLE scanning, BLE wake advertising, Bonjour P2P/AWDL discovery, and AirDrop transfer over owly-airdrop."
 license = "MIT"
-repository = "https://git.manymath.com/sneurlax/airdrop"
+repository = "https://github.com/ManyMath/airdrop"
 
 [lib]
 # cdylib and staticlib are what the package's build hook (hook/build.dart) can
