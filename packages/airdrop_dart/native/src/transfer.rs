@@ -1199,20 +1199,20 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
                 model_name: p.model_name,
                 direct: p.direct,
             };
-            if bonjour.is_err() && direct.is_err() {
-                return Err(format!(
-                    "Bonjour P2P failed: {}; direct AWDL discovery failed: {}",
-                    bonjour.unwrap_err(),
-                    direct.unwrap_err()
-                ));
+            match (bonjour, direct) {
+                (Err(bonjour_err), Err(direct_err)) => Err(format!(
+                    "Bonjour P2P failed: {bonjour_err}; direct AWDL discovery failed: {direct_err}"
+                )),
+                (bonjour, direct) => {
+                    let direct_dtos = direct.unwrap_or_default().into_iter().map(to_dto).collect();
+                    let mdns_dtos = bonjour
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(to_dto)
+                        .collect();
+                    Ok(merge_p2p_peers(direct_dtos, mdns_dtos))
+                }
             }
-            let direct_dtos = direct.unwrap_or_default().into_iter().map(to_dto).collect();
-            let mdns_dtos = bonjour
-                .unwrap_or_default()
-                .into_iter()
-                .map(to_dto)
-                .collect();
-            Ok(merge_p2p_peers(direct_dtos, mdns_dtos))
         }
         #[cfg(target_os = "linux")]
         {
