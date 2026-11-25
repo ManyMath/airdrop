@@ -146,6 +146,34 @@ pub(crate) fn classify_usb_id(
     }
 }
 
+/// The attached adapter that `owly-userspace` can drive, if possible one that is
+/// ready to use. It has a driver for the MT7612U, not for other 5 GHz chips.
+#[cfg(any(windows, test))]
+fn owly_userspace_radio(dongles: &[UsbDongleInfo]) -> Option<&UsbDongleInfo> {
+    let driven = || {
+        dongles
+            .iter()
+            .filter(|d| matches!(d.vid_pid.as_str(), "0e8d:7612" | "0b05:17eb" | "0846:9053"))
+    };
+    driven()
+        .find(|d| d.driver_ready)
+        .or_else(|| driven().next())
+}
+
+/// Says that `owly-userspace` can't drive the attached adapters.
+#[cfg(any(windows, test))]
+fn no_userspace_driver(dongles: &[UsbDongleInfo]) -> Option<String> {
+    let dongle = dongles.first()?;
+    let mut reason = format!(
+        "owly-userspace has no driver yet for the attached {}, {}",
+        dongle.vid_pid, dongle.chipset
+    );
+    if !dongle.supports_5ghz_awdl {
+        reason.push_str(". Of the AWDL social channels 6, 44 and 149 it could use channel 6");
+    }
+    Some(reason)
+}
+
 #[cfg(target_os = "linux")]
 fn scan_linux_usb_dongles_in(root: &std::path::Path) -> Vec<UsbDongleInfo> {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -1638,38 +1666,110 @@ fn scan_windows_usb_dongles() -> Vec<UsbDongleInfo> {
 
 #[cfg(windows)]
 fn windows_report() -> CapabilityReport {
-    let mut details = BTreeMap::new();
     let usb_dongles = scan_windows_usb_dongles();
-    let has_5ghz_ready = usb_dongles
-        .iter()
-        .any(|d| d.supports_5ghz_awdl && d.driver_ready);
-    let has_5ghz_any = usb_dongles.iter().any(|d| d.supports_5ghz_awdl);
-    let has_ar9271 = usb_dongles.iter().any(|d| d.vid_pid == "0cf3:9271");
-    details.insert("usbDongleCount".to_string(), usb_dongles.len().to_string());
+    let awdl0_scope_id = crate::transfer::windows_interface_scope_id("awdl0");
+    let awdl0_link_local = if awdl0_scope_id != 0 {
+        crate::transfer::windows_interface_ipv6_link_local("awdl0").ok()
+    } else {
+        None
+    };
+    windows_report_from_probe(usb_dongles, awdl0_scope_id, awdl0_link_local.as_deref())
+}
 
-    let (awdl_avail, awdl_reason, awdl_next) = if has_5ghz_ready {
+#[cfg(any(windows, test))]
+fn windows_report_from_probe(
+    usb_dongles: Vec<UsbDongleInfo>,
+    awdl0_scope_id: u32,
+    awdl0_link_local: Option<&str>,
+) -> CapabilityReport {
+    let mut details = BTreeMap::new();
+    let radio = owly_userspace_radio(&usb_dongles);
+    let ready_radio = radio.filter(|d| d.driver_ready);
+    let awdl0_has_link_local = awdl0_scope_id != 0 && awdl0_link_local.is_some();
+
+    details.insert("usbDongleCount".to_string(), usb_dongles.len().to_string());
+    details.insert("awdl0ScopeId".to_string(), awdl0_scope_id.to_string());
+    details.insert(
+        "awdl0HasLinkLocal".to_string(),
+        awdl0_has_link_local.to_string(),
+    );
+    if let Some(ll) = awdl0_link_local {
+        details.insert("awdl0LinkLocal".to_string(), ll.to_string());
+    }
+
+    let (awdl_avail, awdl_reason, awdl_next) = if awdl0_has_link_local {
+        let ll = awdl0_link_local.unwrap_or("fe80::");
+        (
+            CapabilityAvailability::Available,
+            format!(
+                "Userspace AWDL interface awdl0 (scopeId={awdl0_scope_id}, {ll}) active via MT7612U WinUSB + Wintun"
+            ),
+            "Run AirdropTransfer.browseP2p() / startReceiver on awdl0".to_string(),
+        )
+    } else if awdl0_scope_id != 0 {
         (
             CapabilityAvailability::RequiresConfiguration,
-            "5 GHz MT7612U (0e8d:7612) attached with driver ready; userspace MT7612U RF init pending in owly-userspace".to_string(),
-            "Complete MT7612U firmware/calibration/channel sequence in owly-userspace".to_string(),
+            format!(
+                "Wintun awdl0 (scopeId={awdl0_scope_id}) present without a link-local IPv6 address"
+            ),
+            "Assign a modified EUI-64 fe80::/64 address to awdl0 via owly-userspace wintun_awdl"
+                .to_string(),
         )
-    } else if has_5ghz_any {
+    } else if let Some(d) = ready_radio {
         (
             CapabilityAvailability::RequiresConfiguration,
-            "5 GHz MT7612U (0e8d:7612) attached without WinUSB bound (NDIS WLAN drivers lack Action Frame TX and channel control; WinUSB required for owly-userspace nusb)".to_string(),
-            "Bind WinUSB to 0e8d:7612 and run owly-userspace usb_probe".to_string(),
+            format!(
+                "{}, {}, attached with WinUSB ready; awdl0 not started yet",
+                d.vid_pid, d.chipset
+            ),
+            "Run owly-userspace wintun_awdl (or live_usb_airdrop) to bring up awdl0".to_string(),
         )
-    } else if has_ar9271 {
+    } else if let Some(d) = radio {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            format!(
+                "{}, {}, attached without WinUSB bound (NDIS WLAN drivers lack Action Frame TX and channel control; WinUSB required for owly-userspace nusb)",
+                d.vid_pid, d.chipset
+            ),
+            format!(
+                "Bind WinUSB to {} and run owly-userspace usb_probe",
+                d.vid_pid
+            ),
+        )
+    } else if let Some(reason) = no_userspace_driver(&usb_dongles) {
         (
             CapabilityAvailability::RequiresExternalHardware,
-            "Attached Qualcomm AR9271 (0cf3:9271) is 2.4 GHz channel 6 only (no driver/WinUSB bound); Apple AWDL social channels require 5 GHz ch 44/149 (MT7612U 0e8d:7612)".to_string(),
-            "Move MT7612U (0e8d:7612) to Windows after Linux RF tests and bind WinUSB".to_string(),
+            reason,
+            "Attach an MT7612U (0e8d:7612) dongle and bind WinUSB".to_string(),
         )
     } else {
         (
             CapabilityAvailability::RequiresExternalHardware,
             "Internal NDIS WDI drivers drop raw 802.11 Apple OUI action frames; no MT7612U (0e8d:7612) dongle attached".to_string(),
-            "Attach 5 GHz MT7612U dongle with WinUSB + owly-userspace".to_string(),
+            "Attach an MT7612U dongle with WinUSB + owly-userspace".to_string(),
+        )
+    };
+
+    let (bonjour_avail, bonjour_mech, bonjour_reason, bonjour_next) = if awdl0_has_link_local {
+        (
+            CapabilityAvailability::Available,
+            "owly-airdrop Mdns on awdl0",
+            format!("awdl0 (scopeId={awdl0_scope_id}) ready for ff02::fb mDNS"),
+            "Run AirdropTransfer.browseP2p()".to_string(),
+        )
+    } else if ready_radio.is_some() {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            "owly-airdrop Mdns on Wintun awdl0",
+            "MT7612U WinUSB ready; start owly-userspace wintun_awdl to expose awdl0 for ff02::fb mDNS".to_string(),
+            "Start wintun_awdl on awdl0 before calling browseP2p()".to_string(),
+        )
+    } else {
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            "owly-airdrop Mdns (needs AWDL interface or userspace PHY)",
+            "Requires active AWDL PHY from owly-userspace to exchange ff02::fb mDNS".to_string(),
+            "Attach MT7612U with WinUSB and run owly-userspace wintun_awdl".to_string(),
         )
     };
 
@@ -1695,23 +1795,23 @@ fn windows_report() -> CapabilityReport {
             layer(
                 "awdlFrameObservation",
                 awdl_avail,
-                "owly-userspace + nusb/WinUSB (or NDIS/pktmon check)",
+                "owly-userspace + nusb/WinUSB",
                 awdl_reason.clone(),
                 awdl_next.clone(),
             ),
             layer(
                 "awdlParticipation",
                 awdl_avail,
-                "owly-userspace smoltcp + WinUSB MT7612U",
+                "owly-userspace Wintun + WinUSB MT7612U",
                 awdl_reason,
                 awdl_next,
             ),
             layer(
                 "bonjourDiscovery",
-                CapabilityAvailability::RequiresExternalHardware,
-                "owly-airdrop Mdns (needs AWDL interface or userspace PHY)",
-                "Requires active AWDL PHY from owly-userspace to exchange ff02::fb mDNS",
-                "Couple owly-airdrop mDNS over owly-userspace smoltcp socket",
+                bonjour_avail,
+                bonjour_mech,
+                bonjour_reason,
+                bonjour_next,
             ),
             layer(
                 "protocolDiscovery",
@@ -1961,6 +2061,24 @@ mod tests {
     }
 
     #[test]
+    fn windows_report_does_not_rule_out_the_2_4_ghz_band() {
+        let ar = classify_usb_id("0cf3", "9271", String::new(), false).unwrap();
+        let report = windows_report_from_probe(vec![ar], 0, None);
+        let layer = report
+            .layers
+            .iter()
+            .find(|l| l.stage == "awdlParticipation")
+            .unwrap();
+        assert_eq!(
+            layer.availability,
+            CapabilityAvailability::RequiresExternalHardware
+        );
+        assert!(layer.reason.contains("AR9271"));
+        assert!(layer.reason.contains("channel 6"));
+        assert!(!layer.reason.contains("require 5 GHz"));
+    }
+
+    #[test]
     fn windows_userspace_service_distinguishes_winusb_from_ndis() {
         assert!(is_userspace_usb_service("WinUSB"));
         assert!(is_userspace_usb_service("libusbK"));
@@ -2116,6 +2234,51 @@ mod tests {
             "payloadIntegrity",
         ] {
             assert!(stages.contains(&required), "missing stage {required}");
+        }
+    }
+
+    #[test]
+    fn windows_capability_builder_reflects_awdl0_and_winusb_state() {
+        let ready_dongle =
+            vec![classify_usb_id("0e8d", "7612", "WINUSB".to_string(), true).unwrap()];
+
+        let pending = windows_report_from_probe(ready_dongle.clone(), 0, None);
+        assert_eq!(
+            pending.details.get("awdl0ScopeId").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            pending.details.get("awdl0HasLinkLocal").map(String::as_str),
+            Some("false")
+        );
+        for stage in [
+            "awdlFrameObservation",
+            "awdlParticipation",
+            "bonjourDiscovery",
+        ] {
+            let entry = pending.layers.iter().find(|l| l.stage == stage).unwrap();
+            assert_eq!(
+                entry.availability,
+                CapabilityAvailability::RequiresConfiguration
+            );
+        }
+
+        let live = windows_report_from_probe(ready_dongle, 42, Some("fe80::202:b3ff:fe01:0203"));
+        assert_eq!(
+            live.details.get("awdl0ScopeId").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            live.details.get("awdl0HasLinkLocal").map(String::as_str),
+            Some("true")
+        );
+        for stage in [
+            "awdlFrameObservation",
+            "awdlParticipation",
+            "bonjourDiscovery",
+        ] {
+            let entry = live.layers.iter().find(|l| l.stage == stage).unwrap();
+            assert_eq!(entry.availability, CapabilityAvailability::Available);
         }
     }
 }

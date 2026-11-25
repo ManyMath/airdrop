@@ -307,7 +307,8 @@ class AirdropTransfer {
   /// macOS combines Bonjour P2P browsing with direct `/Discover` probes of
   /// native `awdl0` peers, because current Apple receivers may be present on
   /// AWDL without a resolvable `_airdrop._tcp` instance. Linux browses mDNS on
-  /// the `awdl0` supplied by Owly.
+  /// the `awdl0` supplied by Owly, and Windows browses mDNS on the `awdl0`
+  /// virtual interface exposed by `owly-userspace`'s Wintun bridge.
   static Future<List<AirdropPeer>> browseP2p({
     Duration timeout = const Duration(seconds: 3),
   }) => impl.browseP2p(timeout: timeout);

@@ -103,8 +103,8 @@ impl AirdropBleAdvertiserHandle {
 }
 
 /// Best-effort ephemeral AirDrop v3 BLE wake broadcast (`BLE-1`) used during
-/// `browseP2p`. Returns `None` if unsupported or BlueZ cannot advertise.
-#[cfg(target_os = "linux")]
+/// `browseP2p`. Returns `None` if unsupported or the BLE stack cannot advertise.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn try_start_ephemeral_wake() -> Option<AirdropBleAdvertiserHandle> {
     let mut tag = [0u8; 3];
     if getrandom::fill(&mut tag).is_err() {

@@ -12,7 +12,7 @@ use owly_airdrop::driver::receiver::Receiver;
 use owly_airdrop::driver::receiver::{Options as ReceiverOptions, ReceiverEvent, Request};
 use owly_airdrop::driver::sender::{Event as SenderEvent, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use owly_airdrop::proto::mdns::Burst;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 use owly_airdrop::proto::mdns::SUPPORTS_DVZIP;
@@ -70,9 +70,25 @@ fn interface_name(scope_id: u32) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows, test))]
 fn is_awdl_interface_name(name: &str) -> bool {
     name.starts_with("awdl")
+}
+
+#[cfg(any(windows, test))]
+fn is_eui64_link_local(ip: Ipv6Addr) -> bool {
+    let o = ip.octets();
+    ip.is_unicast_link_local() && o[11] == 0xff && o[12] == 0xfe
+}
+
+#[cfg(any(windows, test))]
+fn pick_preferred_link_local(addrs: &[Ipv6Addr], prefer_eui64: bool) -> Option<Ipv6Addr> {
+    if prefer_eui64 {
+        if let Some(eui64) = addrs.iter().copied().find(|&ip| is_eui64_link_local(ip)) {
+            return Some(eui64);
+        }
+    }
+    addrs.iter().copied().find(|ip| ip.is_unicast_link_local())
 }
 
 #[cfg(target_os = "linux")]
@@ -239,6 +255,16 @@ fn register_owly_mdns(
     let mdns = Mdns::new(scope_id);
     #[cfg(target_os = "linux")]
     let mdns = mdns.with_burst(awdl_mdns_burst(scope_id));
+    #[cfg(windows)]
+    let mdns = if scope_id != 0 && scope_id == windows_interface_scope_id("awdl0") {
+        mdns.with_burst(Some(Burst {
+            count: 64,
+            interval: Duration::from_micros(16_400),
+            pause: Duration::from_secs(3),
+        }))
+    } else {
+        mdns
+    };
     let reg = runtime
         .block_on(mdns.register(service))
         .map_err(|e| format!("mDNS register on scope {scope_id}: {e}"))?;
@@ -841,7 +867,7 @@ fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn windows_interface_scope_id(name: &str) -> u32 {
+pub(crate) fn windows_interface_scope_id(name: &str) -> u32 {
     use windows_sys::Win32::Foundation::NO_ERROR;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         if_nametoindex, ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
@@ -862,7 +888,7 @@ fn windows_interface_scope_id(name: &str) -> u32 {
 }
 
 #[cfg(windows)]
-fn windows_interface_ipv6_link_local(name: &str) -> Result<String, String> {
+pub(crate) fn windows_interface_ipv6_link_local(name: &str) -> Result<String, String> {
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -895,6 +921,7 @@ fn windows_interface_ipv6_link_local(name: &str) -> Result<String, String> {
                     && unsafe { CStr::from_ptr(adapter.AdapterName.cast()) }.to_string_lossy()
                         == name;
                 if friendly_match || adapter_name_match {
+                    let mut link_locals = Vec::new();
                     let mut uc = adapter.FirstUnicastAddress;
                     while !uc.is_null() {
                         let unicast = unsafe { &*uc };
@@ -909,10 +936,15 @@ fn windows_interface_ipv6_link_local(name: &str) -> Result<String, String> {
                             };
                             let ip = Ipv6Addr::from(unsafe { sin6.sin6_addr.u.Byte });
                             if ip.is_unicast_link_local() {
-                                return Ok(ip.to_string());
+                                link_locals.push(ip);
                             }
                         }
                         uc = unicast.Next;
+                    }
+                    if let Some(ip) =
+                        pick_preferred_link_local(&link_locals, is_awdl_interface_name(name))
+                    {
+                        return Ok(ip.to_string());
                     }
                     return Err(format!("no IPv6 link-local address on {name}"));
                 }
@@ -1259,7 +1291,23 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
             }
             browse_scope_sync(scope_id, timeout_ms)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let scope_id = windows_interface_scope_id("awdl0");
+            if scope_id == 0 {
+                return Err(
+                    "awdl0 interface not found (start owly userspace Wintun bridge first)"
+                        .to_string(),
+                );
+            }
+            let wake_guard = crate::ble_adv::try_start_ephemeral_wake();
+            let result = browse_scope_sync(scope_id, timeout_ms);
+            if let Some(wake) = wake_guard {
+                wake.stop();
+            }
+            result
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = timeout_ms;
             Err("P2P/AWDL mDNS browse is not available on this OS".to_string())
@@ -1891,13 +1939,29 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn awdl_interface_names_select_burst_announcements() {
         assert!(is_awdl_interface_name("awdl0"));
         assert!(is_awdl_interface_name("awdl-test"));
         assert!(!is_awdl_interface_name("wlan0"));
         assert!(!is_awdl_interface_name("lo"));
+    }
+
+    #[test]
+    fn preferred_link_local_prefers_eui64_on_awdl() {
+        let rfc7217: Ipv6Addr = "fe80::1234:5678:9abc:def0".parse().unwrap();
+        let eui64: Ipv6Addr = "fe80::0011:22ff:fe33:4455".parse().unwrap();
+        let global: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            pick_preferred_link_local(&[global, rfc7217, eui64], true),
+            Some(eui64)
+        );
+        assert_eq!(
+            pick_preferred_link_local(&[global, rfc7217, eui64], false),
+            Some(rfc7217)
+        );
+        assert_eq!(pick_preferred_link_local(&[rfc7217], true), Some(rfc7217));
+        assert_eq!(pick_preferred_link_local(&[global], true), None);
     }
 
     #[test]
