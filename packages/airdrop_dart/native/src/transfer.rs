@@ -1247,7 +1247,10 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
             }
             result
         }
-        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "linux"))))]
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "linux"))
+        ))]
         {
             let awdl_c = CString::new("awdl0").expect("static");
             let scope_id = unsafe { libc::if_nametoindex(awdl_c.as_ptr()) };

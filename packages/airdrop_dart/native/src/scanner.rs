@@ -15,7 +15,17 @@ use crate::transfer::shared_rt;
 
 const APPLE_COMPANY_ID: u16 = 0x004C;
 const DEVICE_TTL: Duration = Duration::from_secs(60);
+const AIRDROP_HOLD_TTL: Duration = Duration::from_secs(10);
 const MAX_DEVICES: usize = 1024;
+
+#[cfg(target_os = "android")]
+static ANDROID_SCAN_DEVICES: std::sync::OnceLock<Mutex<HashMap<String, DeviceInfo>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn android_scan_cache() -> &'static Mutex<HashMap<String, DeviceInfo>> {
+    ANDROID_SCAN_DEVICES.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -29,11 +39,36 @@ pub struct DeviceInfo {
     pub is_airdrop: bool,
     pub manufacturer_data: Vec<u8>,
     seen_at: Instant,
+    airdrop_seen_at: Option<Instant>,
+}
+
+fn merge_device_info(existing: Option<&DeviceInfo>, mut incoming: DeviceInfo) -> DeviceInfo {
+    if incoming.airdrop_seen_at.is_none() && incoming.is_airdrop {
+        incoming.airdrop_seen_at = Some(incoming.seen_at);
+    }
+    if let Some(prev) = existing {
+        if incoming.name.is_none() {
+            incoming.name = prev.name.clone();
+        }
+        // Apple devices interleave Nearby Info (0x10) and AirDrop (0x05) adverts;
+        // retain recent 0x05 payloads across non-0x05 frames within AIRDROP_HOLD_TTL.
+        if !incoming.is_airdrop && prev.is_airdrop {
+            let held_recent = prev.airdrop_seen_at.unwrap_or(prev.seen_at);
+            if incoming.seen_at.saturating_duration_since(held_recent) <= AIRDROP_HOLD_TTL {
+                incoming.is_airdrop = true;
+                incoming.manufacturer_data = prev.manufacturer_data.clone();
+                incoming.airdrop_seen_at = Some(held_recent);
+            }
+        } else if !incoming.is_airdrop && incoming.manufacturer_data.is_empty() {
+            incoming.manufacturer_data = prev.manufacturer_data.clone();
+        }
+    }
+    incoming
 }
 
 fn upsert_device(devices: &Mutex<HashMap<String, DeviceInfo>>, info: DeviceInfo) {
     let mut map = lock_unpoisoned(devices);
-    let now = Instant::now();
+    let now = info.seen_at;
     map.retain(|_, device| now.saturating_duration_since(device.seen_at) <= DEVICE_TTL);
     if map.len() >= MAX_DEVICES && !map.contains_key(&info.id) {
         if let Some(oldest) = map
@@ -44,7 +79,29 @@ fn upsert_device(devices: &Mutex<HashMap<String, DeviceInfo>>, info: DeviceInfo)
             map.remove(&oldest);
         }
     }
-    map.insert(info.id.clone(), info);
+    let merged = merge_device_info(map.get(&info.id), info);
+    map.insert(merged.id.clone(), merged);
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn record_android_scan_result(
+    id: String,
+    name: Option<String>,
+    rssi: i16,
+    manufacturer_data: Vec<u8>,
+) {
+    let now = Instant::now();
+    let is_airdrop = continuity::contains_airdrop(&manufacturer_data);
+    let info = DeviceInfo {
+        id,
+        name,
+        rssi,
+        is_airdrop,
+        manufacturer_data,
+        seen_at: now,
+        airdrop_seen_at: is_airdrop.then_some(now),
+    };
+    upsert_device(android_scan_cache(), info);
 }
 
 async fn device_info_from_peripheral(peripheral: &Peripheral) -> Option<DeviceInfo> {
@@ -57,13 +114,15 @@ async fn device_info_from_peripheral(peripheral: &Peripheral) -> Option<DeviceIn
         apple_data = data.clone();
         is_airdrop = continuity::contains_airdrop(data);
     }
+    let now = Instant::now();
     Some(DeviceInfo {
         id,
         name: props.local_name,
         rssi,
         is_airdrop,
         manufacturer_data: apple_data,
-        seen_at: Instant::now(),
+        seen_at: now,
+        airdrop_seen_at: is_airdrop.then_some(now),
     })
 }
 
@@ -81,11 +140,13 @@ async fn refresh_peripheral_by_id(
 
 pub struct Scanner {
     runtime: &'static Runtime,
-    manager: Manager,
+    manager: Option<Manager>,
     scanning: Arc<AtomicBool>,
     devices: Arc<Mutex<HashMap<String, DeviceInfo>>>,
     stop_notify: Arc<Notify>,
     scan_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "android")]
+    android_scanner: Mutex<Option<crate::android_jni::AndroidBleScanner>>,
 }
 
 #[cfg(target_os = "ios")]
@@ -162,9 +223,24 @@ impl Scanner {
         #[cfg(target_os = "ios")]
         ios_tcc_guard::ensure_ios_bluetooth_info_plist()?;
         let runtime = shared_rt()?;
-        let manager = runtime
-            .block_on(Manager::new())
-            .map_err(|e| format!("BLE manager: {e}"))?;
+        #[cfg(target_os = "android")]
+        let manager = if crate::android_jni::is_bridge_ready() {
+            None
+        } else {
+            Some(runtime.block_on(Manager::new()).map_err(|e| {
+                format!(
+                    "Android BLE scanner requires AirdropAndroidBridge.init(context) \
+                     (or droidplug classes for btleplug fallback): {e}"
+                )
+            })?)
+        };
+        #[cfg(not(target_os = "android"))]
+        let manager = Some(
+            runtime
+                .block_on(Manager::new())
+                .map_err(|e| format!("BLE manager: {e}"))?,
+        );
+
         Ok(Scanner {
             runtime,
             manager,
@@ -172,6 +248,8 @@ impl Scanner {
             devices: Arc::new(Mutex::new(HashMap::new())),
             stop_notify: Arc::new(Notify::new()),
             scan_task: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            android_scanner: Mutex::new(None),
         })
     }
 
@@ -184,7 +262,28 @@ impl Scanner {
             return Ok(());
         }
 
-        let adapters = match self.runtime.block_on(self.manager.adapters()) {
+        #[cfg(target_os = "android")]
+        if crate::android_jni::is_bridge_ready() {
+            lock_unpoisoned(android_scan_cache()).clear();
+            let android_scan = match crate::android_jni::AndroidBleScanner::start() {
+                Ok(s) => s,
+                Err(e) => {
+                    self.scanning.store(false, Ordering::SeqCst);
+                    return Err(e);
+                }
+            };
+            if let Some(prev) = lock_unpoisoned(&self.android_scanner).replace(android_scan) {
+                let _ = prev.stop();
+            }
+            return Ok(());
+        }
+
+        let Some(manager) = self.manager.as_ref() else {
+            self.scanning.store(false, Ordering::SeqCst);
+            return Err("BLE manager unavailable".to_string());
+        };
+
+        let adapters = match self.runtime.block_on(manager.adapters()) {
             Ok(a) => a,
             Err(e) => {
                 self.scanning.store(false, Ordering::SeqCst);
@@ -235,24 +334,31 @@ impl Scanner {
                                 if let Some(apple) = manufacturer_data.get(&APPLE_COMPANY_ID) {
                                     let is_airdrop = continuity::contains_airdrop(apple);
                                     let id_str = id.to_string();
-                                    let found_existing = {
+                                    let now = Instant::now();
+                                    let existing_seen = {
                                         let mut map = lock_unpoisoned(&devices);
                                         if let Some(existing) = map.get_mut(&id_str) {
                                             existing.manufacturer_data = apple.clone();
-                                            existing.is_airdrop = is_airdrop;
-                                            existing.seen_at = Instant::now();
+                                            if is_airdrop {
+                                                existing.is_airdrop = true;
+                                                existing.airdrop_seen_at = Some(now);
+                                            }
+                                            existing.seen_at = now;
                                             true
                                         } else {
                                             false
                                         }
                                     };
-                                    if !found_existing {
+                                    if !existing_seen {
                                         refresh_peripheral_by_id(&central, &id, &devices).await;
                                         let mut map = lock_unpoisoned(&devices);
                                         if let Some(existing) = map.get_mut(&id_str) {
                                             existing.manufacturer_data = apple.clone();
-                                            existing.is_airdrop = is_airdrop;
-                                            existing.seen_at = Instant::now();
+                                            if is_airdrop {
+                                                existing.is_airdrop = true;
+                                                existing.airdrop_seen_at = Some(now);
+                                            }
+                                            existing.seen_at = now;
                                         }
                                     }
                                 }
@@ -295,6 +401,10 @@ impl Scanner {
 
     pub fn stop_scan(&self) {
         self.scanning.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "android")]
+        if let Some(android_scan) = lock_unpoisoned(&self.android_scanner).take() {
+            let _ = android_scan.stop();
+        }
         self.stop_notify.notify_waiters();
         let handle = lock_unpoisoned(&self.scan_task).take();
         if let Some(handle) = handle {
@@ -309,6 +419,13 @@ impl Scanner {
     }
 
     pub fn get_devices(&self) -> Vec<DeviceInfo> {
+        #[cfg(target_os = "android")]
+        if crate::android_jni::is_bridge_ready() {
+            let mut map = lock_unpoisoned(android_scan_cache());
+            let now = Instant::now();
+            map.retain(|_, device| now.saturating_duration_since(device.seen_at) <= DEVICE_TTL);
+            return map.values().cloned().collect();
+        }
         lock_unpoisoned(&self.devices).values().cloned().collect()
     }
 }
@@ -325,6 +442,7 @@ mod tests {
             is_airdrop: false,
             manufacturer_data: Vec::new(),
             seen_at,
+            airdrop_seen_at: None,
         }
     }
 
@@ -345,13 +463,54 @@ mod tests {
     fn device_cache_prunes_expired_entries() {
         let devices = Mutex::new(HashMap::new());
         let now = Instant::now();
-        upsert_device(
-            &devices,
-            device(1, now - DEVICE_TTL - Duration::from_secs(1)),
-        );
-        upsert_device(&devices, device(2, now));
+        let mut stale = device(1, now);
+        stale.seen_at = now;
+        upsert_device(&devices, stale);
+        let later = now + DEVICE_TTL + Duration::from_secs(1);
+        upsert_device(&devices, device(2, later));
         let map = lock_unpoisoned(&devices);
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("2"));
+    }
+
+    #[test]
+    fn upsert_preserves_name_and_recent_airdrop_across_interleaved_advert() {
+        let devices = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let mut airdrop_pkt = vec![0x05, 0x12];
+        airdrop_pkt.extend_from_slice(&[0u8; 18]);
+
+        upsert_device(
+            &devices,
+            DeviceInfo {
+                id: "peer-1".to_string(),
+                name: Some("ApplePeer".to_string()),
+                rssi: -45,
+                is_airdrop: true,
+                manufacturer_data: airdrop_pkt.clone(),
+                seen_at: t0,
+                airdrop_seen_at: Some(t0),
+            },
+        );
+
+        let nearby_only = vec![0x10, 0x05, 0x0b, 0x1c, 0x5d, 0x22, 0x08];
+        upsert_device(
+            &devices,
+            DeviceInfo {
+                id: "peer-1".to_string(),
+                name: None,
+                rssi: -42,
+                is_airdrop: false,
+                manufacturer_data: nearby_only,
+                seen_at: t0 + Duration::from_secs(2),
+                airdrop_seen_at: None,
+            },
+        );
+
+        let entry = lock_unpoisoned(&devices).get("peer-1").unwrap().clone();
+        assert_eq!(entry.name.as_deref(), Some("ApplePeer"));
+        assert_eq!(entry.rssi, -42);
+        assert!(entry.is_airdrop);
+        assert_eq!(entry.manufacturer_data, airdrop_pkt);
     }
 }

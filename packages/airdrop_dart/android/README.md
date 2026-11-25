@@ -1,53 +1,79 @@
 # Android host setup
 
-The Dart build hook bundles `libairdrop_cli.so`, including `JNI_OnLoad` and an
-explicit `AirdropAndroidBridge.nativeInit()` entry point. IPv6/TLS transfer only
+The Dart build hook bundles `libairdrop_cli.so`, including `JNI_OnLoad` and
+explicit JNI entry points on `AirdropAndroidBridge`. IPv6/TLS transfer only
 needs the usual `INTERNET` and `ACCESS_NETWORK_STATE` permissions.
 
-BLE access is not turn-key in a pure Dart package. The Android host app must:
+BLE access and USB OTG radio discovery require host Android integration. The
+Android host app must:
 
-1. For scanning, bundle btleplug's `src/droidplug/java` helper classes and its
-   `io.github.gedgygedgy.rust:jni-utils:0.1.1-SNAPSHOT` Gradle dependency.
-2. Copy [`AirdropAndroidBridge.kt`](AirdropAndroidBridge.kt) into the app module
-   without changing its `com.manymath.airdrop` package.
-3. Declare the appropriate Bluetooth permissions in `AndroidManifest.xml`:
+1. Copy [`AirdropAndroidBridge.kt`](AirdropAndroidBridge.kt) into the app module
+   without changing its `com.manymath.airdrop` package. No external `droidplug`
+   Java sources or snapshot Maven repositories are required: the bridge drives
+   Android's framework `BluetoothLeScanner` (including BLE 5 extended adverts on
+   API 26+) and `BluetoothLeAdvertiser` directly over JNI. (`init()` also probes
+   optional btleplug helpers as a fallback if present.)
+2. Declare the appropriate Bluetooth (and optional USB host) features and
+   permissions in `AndroidManifest.xml`:
 
    ```xml
+   <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+   <uses-permission android:name="android.permission.INTERNET" />
+   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
    <uses-permission android:name="android.permission.BLUETOOTH"
        android:maxSdkVersion="30" />
    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+       android:maxSdkVersion="30" />
+   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
        android:maxSdkVersion="30" />
    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
        android:usesPermissionFlags="neverForLocation" />
    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+
+   <queries>
+       <package android:name="com.google.android.gms" />
+   </queries>
    ```
 
-4. Request `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, and
-   `BLUETOOTH_ADVERTISE` at runtime on API 31 or newer before using the related
-   operations. Pre-31 scanning may also require location permission according
-   to the host app's target SDK and scanning behavior.
-5. Before scanning, call
-   `AirdropAndroidBridge.initScanner(applicationContext)` and fail visibly if
-   it returns `false`. Before advertising only, call
-   `AirdropAndroidBridge.init(applicationContext)` instead. `init` attempts the
-   scanner setup for compatibility but reports core bridge readiness, so the
-   stricter `initScanner` result is the one scanner hosts should check. You can
-   also inspect `isInitialized()`, `isScannerInitialized()`, and
-   `isBleWakeSupported(context)` at runtime before calling FFI operations.
+3. Request `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, and `BLUETOOTH_ADVERTISE` at
+   runtime on API 31+ (or `ACCESS_FINE_LOCATION` on API <= 30) before scanning
+   or advertising.
+4. Call `AirdropAndroidBridge.init(applicationContext)` on startup (or
+   `AirdropAndroidBridge.initScanner(applicationContext)` when you want a single
+   boolean confirming both bridge init and BLE scan readiness). You can also
+   inspect `isInitialized()`, `isScannerInitialized()`, `isBleScanSupported(context)`,
+   `isBleWakeSupported(context)`, `isWifiAwareSupported(context)`, and
+   `probePlatformStateJson()`.
 
-`startBleWakeAdvert` requires an enabled Bluetooth adapter that reports LE
-multiple-advertisement support. It emits the package's existing 20-byte AirDrop
-v3 manufacturer payload under Apple's company identifier (`0x004c`) using
-connectable, low-latency legacy advertising. Start failures (missing permission,
-disabled or unsupported adapter, exhausted advertiser slots, oversized data,
-or timeout) are returned through the normal Dart exception path. Calling
-`AirdropBleAdvertiser.stop()` removes the active advertisement; repeated stops
-are harmless.
+## BLE Continuity & AirDrop v3 Wake
 
-This Android support is only the BLE discovery/wake signal. Android's public
-APIs do not supply Apple's AWDL link, so the bridge alone does not make Android
-appear as a complete AirDrop receiver or enable a transfer to an iPhone. A
-successful device test proves that the Apple manufacturer advertisement is on
-the air; transfer interoperability still requires a mutually reachable IP
-transport and the AirDrop Bonjour/HTTPS exchange.
+- `Airdrop.startScan()` / `Airdrop.getDevices()` captures nearby Apple `0x004C`
+  Continuity TLVs (`0x02`, `0x05`, `0x07`, `0x0F`, `0x10`) and Android-emitted
+  AirDrop v3 beacons using framework `BluetoothLeScanner` in low-latency mode.
+- `AirdropTransfer.startBleWakeAdvert()` emits the 20-byte AirDrop v3
+  manufacturer payload (`0x004C`, `0x05`) using connectable, low-latency legacy
+  advertising when the adapter reports LE multiple-advertisement support.
+  Calling `AirdropBleAdvertiser.stop()` stops the advertisement safely.
+
+## Quick Share, Wi-Fi Aware & External USB OTG Radio Support
+
+Google Play Services Quick Share (`com.google.android.gms`) is present on
+standard Play-certified Android handsets, including MediaTek Dimensity / Helio
+devices, for Android/Quick Share transfers over BLE + Wi-Fi Direct/Hotspot.
+However:
+
+- **No public Android AWDL API exists**, and Apple AWDL interoperability inside
+  Quick Share is restricted to privileged system firmware/Wi-Fi Aware on
+  supported Pixel hardware. Devices without `android.hardware.wifi.aware` (for
+  example MediaTek `MT6878` Solana Seeker and `MT6789` Blackview Active 5)
+  cannot expose Apple AWDL frames from the internal Wi-Fi chipset.
+- `AirdropAndroidBridge` therefore exposes Android's standard `UsbManager`
+  permission and file-descriptor handoff (`hasUsbPermission`,
+  `requestUsbPermission`, `openUsbDeviceFd`, `closeUsbDeviceFd`) so external
+  5 GHz USB OTG radios (such as `0e8d:7612` MT7612U via `owly-userspace`
+  `UsbRadioHandle::open_from_fd`) can supply userspace AWDL transport when
+  attached via USB OTG.
+- The `AirdropTransfer` / `AirdropReceiver` HTTPS + CPIO/bplist/TLS state machine
+  supports `aarch64-linux-android` over any mutually reachable IPv6 transport,
+  including an active OTG AWDL interface.
