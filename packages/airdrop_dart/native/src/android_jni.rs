@@ -302,10 +302,13 @@ fn take_string_error(env: &JNIEnv<'_>, bridge: &GlobalRef, method: &str, fallbac
     if message.is_null() {
         return fallback.to_string();
     }
-    env.get_string(JString::from(message))
+    let text = env
+        .get_string(JString::from(message))
         .map(Into::into)
         .unwrap_or_else(|e| {
             clear_pending_exception(env);
             format!("read Android bridge error: {e}")
-        })
+        });
+    let _ = env.delete_local_ref(message);
+    text
 }

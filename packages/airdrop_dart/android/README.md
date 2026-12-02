@@ -13,6 +13,19 @@ Android host app must:
    Android's framework `BluetoothLeScanner` (including BLE 5 extended adverts on
    API 26+) and `BluetoothLeAdvertiser` directly over JNI. (`init()` also probes
    optional btleplug helpers as a fallback if present.)
+
+   `libairdrop_cli.so` calls the scan, wake-advertising, USB-fd, and `take*Error`
+   methods by name over JNI. Because some have no Kotlin callers, protect them
+   from R8/ProGuard removal in release builds by adding this rule to the app's
+   `proguard-rules.pro`:
+
+   ```proguard
+   -keep class com.manymath.airdrop.AirdropAndroidBridge {
+       public static <methods>;
+       native <methods>;
+   }
+   ```
+
 2. Declare the appropriate Bluetooth (and optional USB host) features and
    permissions in `AndroidManifest.xml`:
 

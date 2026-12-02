@@ -362,10 +362,16 @@ object AirdropAndroidBridge {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent?.action != ACTION_USB_PERMISSION) return
                 val extraDevice = extractUsbDevice(intent)
-                if (extraDevice == null || extraDevice.deviceId == device.deviceId) {
-                    granted.set(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false))
-                    latch.countDown()
-                }
+                // Dynamic receivers were externally reachable before API 33.
+                // Do not trust the broadcast's boolean (or a missing device):
+                // bind the response to this request and confirm the permission
+                // against UsbManager's OS-owned state.
+                if (extraDevice?.deviceId != device.deviceId) return
+                granted.set(
+                    intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) &&
+                        usbManager.hasPermission(device),
+                )
+                latch.countDown()
             }
         }
 
