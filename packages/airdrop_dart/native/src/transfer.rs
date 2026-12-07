@@ -30,6 +30,162 @@ use crate::{cstring_sanitized, set_last_error};
 
 static CRYPTO_INIT: Once = Once::new();
 static SHARED_RT: OnceLock<Runtime> = OnceLock::new();
+const MAX_RECEIVER_CONNECTIONS: u32 = 1024;
+const MAX_RECEIVE_ENTRIES: u32 = 4096;
+const MAX_PEER_TEXT_CHARS: usize = 256;
+const MAX_FILE_TYPE_CHARS: usize = 128;
+const MAX_FILE_OFFER_METADATA_BYTES: usize = 64 << 10;
+const MAX_URL_OFFER_COUNT: usize = 1024;
+const MAX_URL_LENGTH_BYTES: usize = 8 << 10;
+const MAX_URL_OFFER_BYTES: usize = 64 << 10;
+const MAX_SEND_ROOTS: usize = 1024;
+const MAX_EVENT_QUEUE_EVENTS: usize = 256;
+const MAX_EVENT_QUEUE_BYTES: usize = 8 << 20;
+
+fn is_unsafe_display_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// Keep peer-provided labels safe for logs and plain-text UI. Callers must
+/// still use their UI framework's normal escaping when rendering the result.
+fn sanitize_untrusted_text(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .filter(|ch| !is_unsafe_display_control(*ch))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_untrusted_optional(value: Option<String>, max_chars: usize) -> Option<String> {
+    value
+        .map(|value| sanitize_untrusted_text(&value, max_chars))
+        .filter(|value| !value.is_empty())
+}
+
+fn validate_local_label(value: &str, label: &str, allow_empty: bool) -> Result<(), String> {
+    if !allow_empty && value.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if value.chars().count() > MAX_PEER_TEXT_CHARS {
+        return Err(format!(
+            "{label} must not exceed {MAX_PEER_TEXT_CHARS} characters"
+        ));
+    }
+    if value.chars().any(is_unsafe_display_control) {
+        return Err(format!(
+            "{label} must not contain control or bidi characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_url_offer(urls: &[String]) -> Result<(), String> {
+    if urls.len() > MAX_URL_OFFER_COUNT {
+        return Err(format!(
+            "URL offer contains {} items; limit is {MAX_URL_OFFER_COUNT}",
+            urls.len()
+        ));
+    }
+    let mut total = 0usize;
+    for url in urls {
+        if url.len() > MAX_URL_LENGTH_BYTES {
+            return Err(format!(
+                "URL offer contains an item larger than {MAX_URL_LENGTH_BYTES} bytes"
+            ));
+        }
+        total = total
+            .checked_add(url.len())
+            .ok_or_else(|| "URL offer size overflowed".to_string())?;
+        if total > MAX_URL_OFFER_BYTES {
+            return Err(format!(
+                "URL offer exceeds the {MAX_URL_OFFER_BYTES}-byte limit"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_offer(
+    offer: &Offer,
+    max_receive_bytes: u64,
+    max_receive_entries: u32,
+) -> Result<(), String> {
+    match offer {
+        Offer::Files(files) => {
+            if files.len() > max_receive_entries as usize {
+                return Err(format!(
+                    "file offer contains {} entries; limit is {max_receive_entries}",
+                    files.len()
+                ));
+            }
+            let mut declared_bytes = 0u64;
+            let mut metadata_bytes = 0usize;
+            for file in files {
+                metadata_bytes = metadata_bytes
+                    .checked_add(file.name.len())
+                    .and_then(|total| total.checked_add(file.file_type.len()))
+                    .and_then(|total| total.checked_add(file.bom_path.len()))
+                    .ok_or_else(|| "file offer metadata size overflowed".to_string())?;
+                if metadata_bytes > MAX_FILE_OFFER_METADATA_BYTES {
+                    return Err(format!(
+                        "file offer metadata exceeds the {MAX_FILE_OFFER_METADATA_BYTES}-byte limit"
+                    ));
+                }
+                if let Some(size) = file.size {
+                    declared_bytes = declared_bytes
+                        .checked_add(size)
+                        .ok_or_else(|| "file offer declared-size total overflowed".to_string())?;
+                    if declared_bytes > max_receive_bytes {
+                        return Err(format!(
+                            "file offer declares more than the {max_receive_bytes}-byte receive limit"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Offer::Urls(urls) => validate_url_offer(urls),
+    }
+}
+
+fn validate_send_paths(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("paths list must not be empty".to_string());
+    }
+    if paths.len() > MAX_SEND_ROOTS {
+        return Err(format!(
+            "paths list contains {} roots; limit is {MAX_SEND_ROOTS}",
+            paths.len()
+        ));
+    }
+    for path in paths {
+        if path.as_os_str().is_empty() {
+            return Err("send path must not be empty".to_string());
+        }
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("inspect send path {}: {e}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("refusing symlinked send path: {}", path.display()));
+        }
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(format!(
+                "send path is not a regular file or directory: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn ensure_rustls_provider() {
     CRYPTO_INIT.call_once(|| {
@@ -161,6 +317,16 @@ struct MdnsPeerDto {
     direct: bool,
 }
 
+impl MdnsPeerDto {
+    fn sanitize(mut self) -> Self {
+        self.instance = sanitize_untrusted_text(&self.instance, MAX_PEER_TEXT_CHARS);
+        self.host = sanitize_untrusted_text(&self.host, MAX_PEER_TEXT_CHARS);
+        self.computer_name = sanitize_untrusted_optional(self.computer_name, MAX_PEER_TEXT_CHARS);
+        self.model_name = sanitize_untrusted_optional(self.model_name, MAX_PEER_TEXT_CHARS);
+        self
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DiscoverDto {
@@ -169,6 +335,14 @@ struct DiscoverDto {
     computer_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_name: Option<String>,
+}
+
+impl DiscoverDto {
+    fn sanitize(mut self) -> Self {
+        self.computer_name = sanitize_untrusted_optional(self.computer_name, MAX_PEER_TEXT_CHARS);
+        self.model_name = sanitize_untrusted_optional(self.model_name, MAX_PEER_TEXT_CHARS);
+        self
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -206,6 +380,18 @@ struct AskFileDto {
     is_directory: bool,
 }
 
+/// Consent-prompt view of a peer-offered file. The name is display-only (saved
+/// paths come from the archive), so strip bidi/control characters that could
+/// spoof an extension and bound it like other peer labels.
+fn ask_file_dto(file: &owly_airdrop::proto::messages::AskFile) -> AskFileDto {
+    AskFileDto {
+        name: sanitize_untrusted_text(&file.name, MAX_PEER_TEXT_CHARS),
+        file_type: sanitize_untrusted_text(&file.file_type, MAX_FILE_TYPE_CHARS),
+        size: file.size,
+        is_directory: file.is_directory,
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReceiverEventDto {
@@ -226,6 +412,99 @@ struct ReceiverEventDto {
     urls: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+}
+
+impl ReceiverEventDto {
+    fn estimated_size(&self) -> usize {
+        let strings = self
+            .peer
+            .iter()
+            .chain(self.sender_name.iter())
+            .chain(self.sender_model.iter())
+            .chain(self.reason.iter())
+            .map(String::len)
+            .sum::<usize>();
+        let files = self
+            .files
+            .iter()
+            .flatten()
+            .map(|file| file.name.len() + file.file_type.len() + 32)
+            .sum::<usize>();
+        let paths = self.paths.iter().flatten().map(String::len).sum::<usize>();
+        let urls = self.urls.iter().flatten().map(String::len).sum::<usize>();
+        128usize
+            .saturating_add(strings)
+            .saturating_add(files)
+            .saturating_add(paths)
+            .saturating_add(urls)
+    }
+
+    fn dropped_oversized(self) -> Self {
+        Self {
+            kind: "eventDropped",
+            id: self.id,
+            peer: None,
+            sender_name: None,
+            sender_model: None,
+            files: None,
+            paths: None,
+            urls: None,
+            reason: Some("receiver event exceeded the in-memory queue byte limit".to_string()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReceiverEventQueue {
+    items: VecDeque<ReceiverEventDto>,
+    bytes: usize,
+    dropped_events: u64,
+}
+
+impl ReceiverEventQueue {
+    fn push(&mut self, mut event: ReceiverEventDto) {
+        let mut size = event.estimated_size();
+        if size > MAX_EVENT_QUEUE_BYTES {
+            event = event.dropped_oversized();
+            size = event.estimated_size();
+        }
+        while self.items.len() >= MAX_EVENT_QUEUE_EVENTS
+            || self.bytes.saturating_add(size) > MAX_EVENT_QUEUE_BYTES
+        {
+            let Some(removed) = self.items.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(removed.estimated_size());
+            self.dropped_events = self.dropped_events.saturating_add(1);
+        }
+        self.bytes = self.bytes.saturating_add(size);
+        self.items.push_back(event);
+    }
+
+    fn drain(&mut self) -> Vec<ReceiverEventDto> {
+        self.bytes = 0;
+        let mut events = self.items.drain(..).collect::<Vec<_>>();
+        let dropped = std::mem::take(&mut self.dropped_events);
+        if dropped > 0 {
+            events.insert(
+                0,
+                ReceiverEventDto {
+                    kind: "queueOverflow",
+                    id: None,
+                    peer: None,
+                    sender_name: None,
+                    sender_model: None,
+                    files: None,
+                    paths: None,
+                    urls: None,
+                    reason: Some(format!(
+                        "{dropped} older receiver event(s) were dropped to enforce queue limits"
+                    )),
+                },
+            );
+        }
+        events
+    }
 }
 
 #[allow(dead_code)]
@@ -315,7 +594,7 @@ async fn send_target(
 pub struct AirdropReceiverHandle {
     runtime: &'static Runtime,
     port: u16,
-    events: Arc<Mutex<VecDeque<ReceiverEventDto>>>,
+    events: Arc<Mutex<ReceiverEventQueue>>,
     pending_requests: Arc<Mutex<HashMap<u64, Request>>>,
     registration: Option<MdnsRegistration>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -435,7 +714,7 @@ impl AirdropReceiverHandle {
             None
         };
 
-        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let events = Arc::new(Mutex::new(ReceiverEventQueue::default()));
         let events_buf = events.clone();
         let pending_requests: Arc<Mutex<HashMap<u64, Request>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -470,56 +749,77 @@ impl AirdropReceiverHandle {
                                     kind: "discovered",
                                     id: None,
                                     peer: Some(format_peer(peer)),
-                                    sender_name: request.sender_computer_name,
-                                    sender_model: request.sender_model_name,
+                                    sender_name: sanitize_untrusted_optional(
+                                        request.sender_computer_name,
+                                        MAX_PEER_TEXT_CHARS,
+                                    ),
+                                    sender_model: sanitize_untrusted_optional(
+                                        request.sender_model_name,
+                                        MAX_PEER_TEXT_CHARS,
+                                    ),
                                     files: None,
                                     paths: None,
                                     urls: None,
                                     reason: None,
                                 },
                                 ReceiverEvent::Request(req) => {
-                                    let (files, urls) = match &req.ask.offer {
-                                        Offer::Files(list) => (
-                                            Some(
-                                                list.iter()
-                                                    .map(|f| AskFileDto {
-                                                        name: f.name.clone(),
-                                                        file_type: f.file_type.clone(),
-                                                        size: f.size,
-                                                        is_directory: f.is_directory,
-                                                    })
-                                                    .collect(),
-                                            ),
-                                            None,
-                                        ),
-                                        Offer::Urls(u) => (None, Some(u.clone())),
-                                    };
                                     let req_id = req.id;
                                     let peer = format_peer(req.peer);
-                                    let sender_name = req.ask.sender_computer_name.clone();
-                                    let sender_model = (!req.ask.sender_model_name.is_empty())
-                                        .then(|| req.ask.sender_model_name.clone());
-
-                                    let kind = if auto_accept {
-                                        req.accept();
-                                        "requestAccepted"
+                                    let sender_name = sanitize_untrusted_optional(
+                                        Some(req.ask.sender_computer_name.clone()),
+                                        MAX_PEER_TEXT_CHARS,
+                                    );
+                                    let sender_model = sanitize_untrusted_optional(
+                                        Some(req.ask.sender_model_name.clone()),
+                                        MAX_PEER_TEXT_CHARS,
+                                    );
+                                    if let Err(reason) = validate_offer(
+                                        &req.ask.offer,
+                                        max_receive_bytes,
+                                        max_receive_entries,
+                                    ) {
+                                        req.decline();
+                                        ReceiverEventDto {
+                                            kind: "requestRejected",
+                                            id: Some(req_id),
+                                            peer: Some(peer),
+                                            sender_name,
+                                            sender_model,
+                                            files: None,
+                                            paths: None,
+                                            urls: None,
+                                            reason: Some(reason),
+                                        }
                                     } else {
-                                        pending_buf
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(req_id, req);
-                                        "request"
-                                    };
-                                    ReceiverEventDto {
-                                        kind,
-                                        id: Some(req_id),
-                                        peer: Some(peer),
-                                        sender_name: Some(sender_name),
-                                        sender_model,
-                                        files,
-                                        paths: None,
-                                        urls,
-                                        reason: None,
+                                        let (files, urls) = match &req.ask.offer {
+                                            Offer::Files(list) => (
+                                                Some(list.iter().map(ask_file_dto).collect()),
+                                                None,
+                                            ),
+                                            Offer::Urls(u) => (None, Some(u.clone())),
+                                        };
+
+                                        let kind = if auto_accept {
+                                            req.accept();
+                                            "requestAccepted"
+                                        } else {
+                                            pending_buf
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .insert(req_id, req);
+                                            "request"
+                                        };
+                                        ReceiverEventDto {
+                                            kind,
+                                            id: Some(req_id),
+                                            peer: Some(peer),
+                                            sender_name,
+                                            sender_model,
+                                            files,
+                                            paths: None,
+                                            urls,
+                                            reason: None,
+                                        }
                                     }
                                 }
                                 ReceiverEvent::Withdrawn { id } => {
@@ -584,11 +884,10 @@ impl AirdropReceiverHandle {
                                     }
                                 }
                             };
-                            let mut q = events_buf.lock().unwrap_or_else(|e| e.into_inner());
-                            if q.len() >= 256 {
-                                q.pop_front();
-                            }
-                            q.push_back(dto);
+                            events_buf
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(dto);
                         }
                         None => break,
                     }
@@ -620,8 +919,7 @@ impl AirdropReceiverHandle {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect()
+            .drain()
     }
 
     fn respond(&self, request_id: u64, accept: bool) -> Result<(), String> {
@@ -899,9 +1197,13 @@ pub(crate) fn windows_interface_ipv6_link_local(name: &str) -> Result<String, St
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size = 16 * 1024u32;
-    let mut buf = Vec::<u8>::new();
+    // `GetAdaptersAddresses` writes `IP_ADAPTER_ADDRESSES_LH` objects into this
+    // allocation. A byte vector has only byte alignment, so use machine words
+    // to satisfy the structure's alignment requirement on every Windows ABI.
+    let mut buf = Vec::<u64>::new();
     for _ in 0..4 {
-        buf.resize(size as usize, 0);
+        let words = (size as usize).div_ceil(size_of::<u64>());
+        buf.resize(words, 0);
         let rc = unsafe {
             GetAdaptersAddresses(
                 u32::from(AF_INET6),
@@ -1072,7 +1374,12 @@ pub unsafe extern "C" fn airdrop_interface_ipv6_link_local(ifname: *const c_char
 pub extern "C" fn airdrop_browse_mdns(scope_id: u32, timeout_ms: u32) -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| browse_scope_sync(scope_id, timeout_ms)));
     match res {
-        Ok(Ok(peers)) => into_c_json(&peers),
+        Ok(Ok(peers)) => into_c_json(
+            &peers
+                .into_iter()
+                .map(MdnsPeerDto::sanitize)
+                .collect::<Vec<_>>(),
+        ),
         Ok(Err(e)) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -1315,7 +1622,12 @@ pub extern "C" fn airdrop_browse_p2p(timeout_ms: u32) -> *mut c_char {
     }));
 
     match res {
-        Ok(Ok(peers)) => into_c_json(&peers),
+        Ok(Ok(peers)) => into_c_json(
+            &peers
+                .into_iter()
+                .map(MdnsPeerDto::sanitize)
+                .collect::<Vec<_>>(),
+        ),
         Ok(Err(e)) => {
             set_last_error(e);
             std::ptr::null_mut()
@@ -1380,7 +1692,8 @@ pub unsafe extern "C" fn airdrop_discover_peer(
                     found: true,
                     computer_name: Some(r.computer_name),
                     model_name: r.model_name,
-                }),
+                }
+                .sanitize()),
                 None => Ok(DiscoverDto {
                     found: false,
                     computer_name: None,
@@ -1421,12 +1734,11 @@ pub unsafe extern "C" fn airdrop_send_files(
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<SendResultDto, String> {
         let target = parse_target_v6(addr_v6, scope_id, port)?;
         let sender_name = read_c_str(sender_name, "sender_name")?;
+        validate_local_label(&sender_name, "sender_name", false)?;
         let paths_raw = read_c_str(paths_json, "paths_json")?;
         let paths: Vec<PathBuf> = serde_json::from_str(&paths_raw)
             .map_err(|e| format!("invalid paths_json array: {e}"))?;
-        if paths.is_empty() {
-            return Err("paths list must not be empty".to_string());
-        }
+        validate_send_paths(&paths)?;
         send_payload_blocking(target, receiver_flags, sender_name, Payload::Files(paths))
     }));
 
@@ -1460,12 +1772,14 @@ pub unsafe extern "C" fn airdrop_send_urls(
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<SendResultDto, String> {
         let target = parse_target_v6(addr_v6, scope_id, port)?;
         let sender_name = read_c_str(sender_name, "sender_name")?;
+        validate_local_label(&sender_name, "sender_name", false)?;
         let urls_raw = read_c_str(urls_json, "urls_json")?;
         let urls: Vec<String> =
             serde_json::from_str(&urls_raw).map_err(|e| format!("invalid urls_json array: {e}"))?;
         if urls.is_empty() {
             return Err("urls list must not be empty".to_string());
         }
+        validate_url_offer(&urls)?;
         send_payload_blocking(target, RECEIVER_FLAGS, sender_name, Payload::Urls(urls))
     }));
 
@@ -1500,12 +1814,11 @@ pub unsafe extern "C" fn airdrop_send_files_start(
         ensure_rustls_provider();
         let target = parse_target_v6(addr_v6, scope_id, port)?;
         let sender_name = read_c_str(sender_name, "sender_name")?;
+        validate_local_label(&sender_name, "sender_name", false)?;
         let paths_raw = read_c_str(paths_json, "paths_json")?;
         let paths: Vec<PathBuf> = serde_json::from_str(&paths_raw)
             .map_err(|e| format!("invalid paths_json array: {e}"))?;
-        if paths.is_empty() {
-            return Err("paths list must not be empty".to_string());
-        }
+        validate_send_paths(&paths)?;
 
         let rt = shared_rt()?;
         let state = Arc::new(Mutex::new(SendTaskState::default()));
@@ -1682,6 +1995,8 @@ pub unsafe extern "C" fn airdrop_receiver_start(
                 .map_err(|e| format!("invalid IPv6 address {ip_str:?}: {e}"))?;
             let computer_name = read_c_str(computer_name, "computer_name")?;
             let model_name = read_c_str(model_name, "model_name")?;
+            validate_local_label(&computer_name, "computer_name", false)?;
+            validate_local_label(&model_name, "model_name", true)?;
             let save_dir = PathBuf::from(read_c_str(save_dir, "save_dir")?);
             if max_receive_bytes == 0 {
                 return Err("max_receive_bytes must be positive".to_string());
@@ -1689,8 +2004,18 @@ pub unsafe extern "C" fn airdrop_receiver_start(
             if max_receive_entries == 0 {
                 return Err("max_receive_entries must be positive".to_string());
             }
+            if max_receive_entries > MAX_RECEIVE_ENTRIES {
+                return Err(format!(
+                    "max_receive_entries must not exceed {MAX_RECEIVE_ENTRIES}"
+                ));
+            }
             if max_connections == 0 {
                 return Err("max_connections must be positive".to_string());
+            }
+            if max_connections > MAX_RECEIVER_CONNECTIONS {
+                return Err(format!(
+                    "max_connections must not exceed {MAX_RECEIVER_CONNECTIONS}"
+                ));
             }
             AirdropReceiverHandle::start(
                 ip,
@@ -1940,6 +2265,162 @@ mod tests {
     }
 
     #[test]
+    fn receiver_ffi_rejects_an_effectively_unbounded_connection_limit() {
+        let bind = CString::new("::1").unwrap();
+        let name = CString::new("BoundedRx").unwrap();
+        let model = CString::new("Test").unwrap();
+        let save_dir = CString::new(".").unwrap();
+        let receiver = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                name.as_ptr(),
+                model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                0,
+                1 << 20,
+                64,
+                MAX_RECEIVER_CONNECTIONS + 1,
+            )
+        };
+        assert!(receiver.is_null());
+        let error = unsafe { CStr::from_ptr(crate::airdrop_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(error.contains("max_connections must not exceed"));
+
+        let receiver = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                name.as_ptr(),
+                model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                0,
+                1 << 20,
+                MAX_RECEIVE_ENTRIES + 1,
+                8,
+            )
+        };
+        assert!(receiver.is_null());
+        let error = unsafe { CStr::from_ptr(crate::airdrop_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(error.contains("max_receive_entries must not exceed"));
+    }
+
+    #[test]
+    fn untrusted_peer_text_strips_display_controls_and_is_bounded() {
+        let input = format!(
+            "  Alice\n\u{202e}{}  ",
+            "x".repeat(MAX_PEER_TEXT_CHARS + 20)
+        );
+        let sanitized = sanitize_untrusted_text(&input, MAX_PEER_TEXT_CHARS);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\u{202e}'));
+        assert!(sanitized.chars().count() <= MAX_PEER_TEXT_CHARS);
+        assert!(sanitized.starts_with("Alice"));
+        assert!(sanitize_untrusted_optional(Some("\n\u{202e}".into()), 10).is_none());
+        assert!(validate_local_label("Alice", "name", false).is_ok());
+        assert!(validate_local_label("Alice\nAdmin", "name", false).is_err());
+        assert!(validate_local_label("\u{202e}Alice", "name", false).is_err());
+        assert!(validate_local_label("", "name", false).is_err());
+    }
+
+    #[test]
+    fn offered_file_names_strip_bidi_spoofing_and_are_bounded() {
+        let spoof = owly_airdrop::proto::messages::AskFile {
+            name: "invoice\u{202e}fdp.exe".into(),
+            file_type: "public.data".into(),
+            size: Some(1),
+            bom_path: "./x".into(),
+            is_directory: false,
+        };
+        assert_eq!(ask_file_dto(&spoof).name, "invoicefdp.exe");
+        let long = owly_airdrop::proto::messages::AskFile {
+            name: "n".repeat(MAX_PEER_TEXT_CHARS * 4),
+            ..spoof
+        };
+        assert_eq!(
+            ask_file_dto(&long).name.chars().count(),
+            MAX_PEER_TEXT_CHARS
+        );
+    }
+
+    #[test]
+    fn url_offers_are_bounded_by_count_item_and_total_size() {
+        assert!(
+            validate_url_offer(&vec!["https://example.test".into(); MAX_URL_OFFER_COUNT]).is_ok()
+        );
+        assert!(validate_url_offer(&vec![String::new(); MAX_URL_OFFER_COUNT + 1]).is_err());
+        assert!(validate_url_offer(&["x".repeat(MAX_URL_LENGTH_BYTES + 1)]).is_err());
+        assert!(validate_url_offer(&vec!["x".repeat(1024); 65]).is_err());
+    }
+
+    #[test]
+    fn receiver_event_queue_is_bounded_by_count_and_bytes() {
+        let mut queue = ReceiverEventQueue::default();
+        for id in 0..300 {
+            queue.push(ReceiverEventDto {
+                kind: "failed",
+                id: Some(id),
+                peer: None,
+                sender_name: None,
+                sender_model: None,
+                files: None,
+                paths: None,
+                urls: None,
+                reason: Some("small".into()),
+            });
+        }
+        assert_eq!(queue.items.len(), MAX_EVENT_QUEUE_EVENTS);
+
+        for id in 0..10 {
+            queue.push(ReceiverEventDto {
+                kind: "failed",
+                id: Some(id),
+                peer: None,
+                sender_name: None,
+                sender_model: None,
+                files: None,
+                paths: None,
+                urls: None,
+                reason: Some("x".repeat(1 << 20)),
+            });
+        }
+        assert!(queue.bytes <= MAX_EVENT_QUEUE_BYTES);
+        assert!(queue.items.len() < MAX_EVENT_QUEUE_EVENTS);
+        let drained = queue.drain();
+        assert!(!drained.is_empty());
+        assert_eq!(drained[0].kind, "queueOverflow");
+        assert_eq!(queue.bytes, 0);
+        assert_eq!(queue.dropped_events, 0);
+        assert!(queue.items.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_paths_refuse_selected_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let file = real_dir.join("secret.txt");
+        std::fs::write(&file, b"secret").unwrap();
+        assert!(validate_send_paths(std::slice::from_ref(&file)).is_ok());
+
+        let file_link = tmp.path().join("file-link");
+        symlink(&file, &file_link).unwrap();
+        let error = validate_send_paths(&[file_link]).unwrap_err();
+        assert!(error.contains("refusing symlinked send path"));
+    }
+
+    #[test]
     fn awdl_interface_names_select_burst_announcements() {
         assert!(is_awdl_interface_name("awdl0"));
         assert!(is_awdl_interface_name("awdl-test"));
@@ -2011,7 +2492,11 @@ mod tests {
                 8,
             )
         };
-        assert!(!recv.is_null());
+        assert!(
+            !recv.is_null(),
+            "receiver start failed: {}",
+            unsafe { CStr::from_ptr(crate::airdrop_last_error()) }.to_string_lossy()
+        );
         let port = airdrop_receiver_port(recv);
         assert_ne!(port, 0);
 
@@ -2294,6 +2779,78 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn oversized_remote_offer_is_declined_without_queueing_attacker_payload() {
+        use owly_airdrop::proto::messages::AskRequest;
+
+        let tmp_recv = tempfile::tempdir().unwrap();
+        let bind = CString::new("::1").unwrap();
+        let receiver_name = CString::new("BoundedReceiver").unwrap();
+        let receiver_model = CString::new("Test").unwrap();
+        let save_dir = CString::new(tmp_recv.path().to_str().unwrap()).unwrap();
+        let receiver = unsafe {
+            airdrop_receiver_start(
+                bind.as_ptr(),
+                0,
+                0,
+                receiver_name.as_ptr(),
+                receiver_model.as_ptr(),
+                save_dir.as_ptr(),
+                0,
+                1,
+                1 << 20,
+                64,
+                4,
+            )
+        };
+        assert!(!receiver.is_null());
+
+        let ask = AskRequest {
+            transfer_id: Some("00000000-0000-4000-8000-000000000010".into()),
+            transfer_type: None,
+            sender_computer_name: "Mallory\n\u{202e}Admin".into(),
+            sender_model_name: "x".repeat(MAX_PEER_TEXT_CHARS + 20),
+            sender_id: "010203040599".into(),
+            bundle_id: "com.apple.finder".into(),
+            sender_record: None,
+            file_icon: None,
+            described: String::new(),
+            offer: Offer::Urls(vec![String::new(); MAX_URL_OFFER_COUNT + 1]),
+        };
+        let body = owly_airdrop::proto::plist::to_bytes(&ask.to_plist());
+        let mut request = owly_airdrop::proto::http::post_head(
+            "/Ask",
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("Content-Length", &body.len().to_string()),
+            ],
+        );
+        request.extend_from_slice(&body);
+        let _ = tls_roundtrip_http(airdrop_receiver_port(receiver), &[&request]);
+
+        let mut rejection = None;
+        for _ in 0..50 {
+            let events = take_json(airdrop_receiver_poll_events(receiver));
+            rejection = events
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["kind"] == "requestRejected")
+                .cloned();
+            if rejection.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rejection = rejection.expect("expected requestRejected event");
+        assert_eq!(rejection["senderName"], "MalloryAdmin");
+        assert!(rejection["senderModel"].as_str().unwrap().len() <= MAX_PEER_TEXT_CHARS);
+        assert!(rejection.get("urls").is_none());
+        assert!(rejection["reason"].as_str().unwrap().contains("limit"));
+
+        airdrop_receiver_stop(receiver);
     }
 
     fn gzip_odc_archive(entries: &[(owly_airdrop::proto::archive::cpio::Entry, &[u8])]) -> Vec<u8> {
