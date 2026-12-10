@@ -10,6 +10,8 @@ import '../../ble_device.dart';
 import '../../continuity.dart';
 import '../../exceptions.dart';
 
+const int _maxCachedDevices = 1024;
+
 @JS('navigator.bluetooth')
 external _Bluetooth? get _navigatorBluetooth;
 
@@ -205,6 +207,12 @@ class WebBleBackend extends AirdropBackend {
         appleData != null &&
         AirdropPayload.fromManufacturerData(appleData) != null;
 
+    // A nearby transmitter can rotate addresses/identifiers indefinitely.
+    // Keep the passive-scan cache bounded just like the native backend.
+    if (!_devices.containsKey(device.id) &&
+        _devices.length >= _maxCachedDevices) {
+      _devices.remove(_devices.keys.first);
+    }
     _devices[device.id] = BleDevice(
       id: device.id,
       name: device.name,

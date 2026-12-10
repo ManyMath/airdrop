@@ -119,6 +119,9 @@ String normalizePhone(String phone) => phone.replaceAll(RegExp(r'[^0-9]'), '');
 
 /// Computes the 2-byte truncated SHA-256 contact hash used by Apple AirDrop BLE
 /// advertisements (`0x05`). Works in both Dart VM and Web.
+///
+/// This hash is a privacy-sensitive, brute-forceable hint, not authentication.
+/// Do not log or retain it alongside device identifiers or location context.
 Uint8List computeContactHash(String identifier) {
   final digest = sha256.convert(utf8.encode(identifier));
   return Uint8List.fromList(digest.bytes.sublist(0, 2));
@@ -246,6 +249,7 @@ class AirdropPayload {
   final Uint8List email2Hash;
 
   /// All four 2-byte truncated SHA-256 contact hash slots in advert order.
+  /// These values are brute-forceable and must not be treated as identity.
   List<Uint8List> get contactHashes => [
     appleIdHash,
     phoneHash,
@@ -258,6 +262,7 @@ class AirdropPayload {
       contactHashes.every((slot) => slot[0] == 0 && slot[1] == 0);
 
   /// `true` if any of the four hash slots equals [twoByteHash].
+  /// A match is only a discovery hint, never proof of the peer's identity.
   bool matchesHash(Uint8List twoByteHash) {
     if (twoByteHash.length != 2) {
       throw ArgumentError.value(
@@ -272,9 +277,11 @@ class AirdropPayload {
   }
 
   /// `true` if any hash slot matches the normalized [email].
+  /// A match is not authentication and may collide or be brute-forced.
   bool matchesEmail(String email) => matchesHash(computeEmailHash(email));
 
   /// `true` if any hash slot matches the normalized [phone].
+  /// A match is not authentication and may collide or be brute-forced.
   bool matchesPhone(String phone) => matchesHash(computePhoneHash(phone));
 
   /// Hex representation of the v3 rotating [tag], or `null` when absent.

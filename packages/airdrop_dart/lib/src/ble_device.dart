@@ -15,6 +15,9 @@ class BleDevice {
   final String? name;
   final int rssi;
   final bool isAirdrop;
+
+  /// Raw nearby advertisement bytes. These may contain brute-forceable AirDrop
+  /// contact hashes; do not log or persist them with [id], [name], or location.
   final Uint8List manufacturerData;
 
   /// All parsed Apple Continuity TLV records in [manufacturerData].

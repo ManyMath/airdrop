@@ -254,6 +254,61 @@ void main() {
       ),
       throwsRangeError,
     );
+    expect(
+      () => AirdropReceiver.start(
+        bindAddress: '::1',
+        saveDir: Directory.systemTemp.path,
+        maxConnections: 1025,
+      ),
+      throwsRangeError,
+    );
+    expect(
+      () => AirdropReceiver.start(
+        bindAddress: '::1',
+        saveDir: Directory.systemTemp.path,
+        maxReceiveEntries: 4097,
+      ),
+      throwsRangeError,
+    );
+    expect(
+      () => AirdropTransfer.discoverPeer(address: '::1\u0000ignored'),
+      throwsArgumentError,
+    );
+    expect(
+      () => AirdropTransfer.sendFiles(
+        address: '::1',
+        senderName: 'Alice\nAdmin',
+        paths: const ['unused'],
+      ),
+      throwsArgumentError,
+    );
+    expect(
+      () => AirdropTransfer.sendFiles(
+        address: '::1',
+        senderName: '\u202eAlice',
+        paths: const ['unused'],
+      ),
+      throwsArgumentError,
+    );
+    expect(
+      () => AirdropTransfer.sendUrls(
+        address: '::1',
+        urls: [List.filled(8193, 'x').join()],
+      ),
+      throwsRangeError,
+    );
+    expect(
+      () =>
+          AirdropTransfer.sendUrls(address: '::1', urls: List.filled(1025, '')),
+      throwsRangeError,
+    );
+    expect(
+      () => AirdropTransfer.sendFiles(
+        address: '::1',
+        paths: List.filled(1025, 'unused'),
+      ),
+      throwsRangeError,
+    );
   });
 
   test(
