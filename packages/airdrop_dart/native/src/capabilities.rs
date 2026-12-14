@@ -1572,6 +1572,16 @@ fn windows_devnode_service(devinst: u32) -> Option<String> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn parse_windows_usb_vid_pid(id: &str) -> Option<(&str, &str)> {
+    let (vid, remainder) = id.strip_prefix("USB\\VID_")?.split_once("&PID_")?;
+    let pid = remainder.get(..4)?;
+    (vid.len() == 4
+        && vid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && pid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some((vid, pid))
+}
+
 #[cfg(windows)]
 fn scan_windows_usb_dongles() -> Vec<UsbDongleInfo> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -1604,17 +1614,7 @@ fn scan_windows_usb_dongles() -> Vec<UsbDongleInfo> {
     for slice in buf.split(|&c| c == 0).filter(|s| !s.is_empty()) {
         let id = String::from_utf16_lossy(slice);
         let upper = id.to_ascii_uppercase();
-        let Some((vid, pid)) = upper
-            .strip_prefix("USB\\VID_")
-            .and_then(|rest| rest.split_once("&PID_"))
-            .and_then(|(v, p)| {
-                if v.len() == 4 && p.len() >= 4 {
-                    Some((&v[..4], &p[..4]))
-                } else {
-                    None
-                }
-            })
-        else {
+        let Some((vid, pid)) = parse_windows_usb_vid_pid(&upper) else {
             continue;
         };
 
@@ -2084,6 +2084,17 @@ mod tests {
         assert!(is_userspace_usb_service("libusbK"));
         assert!(!is_userspace_usb_service("netr28ux"));
         assert!(!is_userspace_usb_service(""));
+    }
+
+    #[test]
+    fn windows_usb_ids_require_safe_ascii_hex_fields() {
+        assert_eq!(
+            parse_windows_usb_vid_pid("USB\\VID_0E8D&PID_7612&REV_0100"),
+            Some(("0E8D", "7612"))
+        );
+        assert_eq!(parse_windows_usb_vid_pid("USB\\VID_0E8D&PID_761"), None);
+        assert_eq!(parse_windows_usb_vid_pid("USB\\VID_0E8D&PID_76💣2"), None);
+        assert_eq!(parse_windows_usb_vid_pid("USB\\VID_ZE8D&PID_7612"), None);
     }
 
     #[test]
