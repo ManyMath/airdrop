@@ -5,6 +5,7 @@ BLE scanning, Apple Continuity parsing, BLE wake advertising, Bonjour P2P/AWDL d
 The native side (`native/`, crate `airdrop_cli`) combines [btleplug](https://crates.io/crates/btleplug) (cross-platform BLE scanning), [owly-airdrop](https://crates.io/crates/owly-airdrop) (MIT, `t4t5/owly` — AirDrop TLS/HTTPS `/Discover`, `/Ask`, `/Upload`, DVZip/gzip CPIO extraction, and `_airdrop._tcp` mDNS), Linux BlueZ D-Bus / Windows WinRT / Android framework BLE wake advertising, and Apple `libSystem` Bonjour P2P/AWDL discovery. A Dart build hook compiles and bundles it whenever you run, test, or build, so Flutter apps depend on this package directly without a plugin wrapper.
 
 ```dart
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:airdrop/airdrop.dart';
@@ -24,9 +25,10 @@ final peers = await AirdropTransfer.browseP2p();
 await adv.stop();
 
 // 3. Interactive ASK-3 receiver & streaming progress file transfer
+final privateInbox = await Directory.systemTemp.createTemp('airdrop-inbox-');
 final recv = await AirdropReceiver.start(
   bindAddress: '::1',
-  saveDir: '/tmp/inbox',
+  saveDir: privateInbox.path,
   autoAccept: false,
 );
 
@@ -36,6 +38,16 @@ await for (final event in recv.eventsStream()) {
 ```
 
 `Airdrop.backend` picks the FFI backend when the native library is present and falls back to `SilentBackend` (always available, never finds anything) otherwise.
+
+## Security and privacy
+
+- Keep `autoAccept: false` on reachable interfaces and require explicit user consent. The package bounds connections, uploads, extracted bytes/entries, event queues, peer caches, and URL offers; oversized offers are declined and reported as `requestRejected` events.
+- Nearby names, models, file metadata, and URLs are attacker-controlled. Peer display labels are stripped of control/bidirectional-formatting characters and length-bounded, but applications must still use normal UI escaping. Never open a received URL without a separate user action and an allow-list for acceptable schemes.
+- AirDrop's TLS protects traffic from passive observation but its self-signed peer certificates do not establish a trusted real-world identity. Device names and 2-byte BLE contact-hash matches are discovery hints, not authentication.
+- Contact hashes can be brute-forced to recover likely phone numbers or email addresses. Prefer anonymous BLE advertisements, and never log or retain hashes alongside stable device identifiers, accounts, or location context.
+- Use a receiver `saveDir` protected by user-only directory permissions/ACLs. Files inherit the destination's access boundary; the package does not weaken or globally rewrite caller-managed directory permissions.
+- File send paths are treated as capabilities. The native boundary rejects a selected path that is itself a symlink, but callers should still choose files from trusted, non-attacker-writable directories and prevent parent-path or file replacement while a transfer is being prepared.
+- Prebuilt native libraries configured through `hooks.user_defines` or `.dart_tool/prebuilt` execute with the host application's privileges. Only use artifacts from a trusted, integrity-verified source.
 
 ## What it does today
 

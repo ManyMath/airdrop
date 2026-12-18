@@ -8,6 +8,7 @@
 - **Windows networking & userspace AWDL:** Added friendly adapter-name resolution (`ConvertInterfaceAliasToLuid` / `ConvertInterfaceLuidToIndex`) to `interfaceScopeId`, EUI-64-preferring `fe80::/10` lookup in `interfaceLinkLocalIpv6`, `awdl0` P2P browsing in `browseP2p` with ephemeral WinRT BLE wake advertising, and 64-frame AWDL mDNS bursts when registering receivers on userspace `awdl0`.
 - **Runtime capability probing:** Added 11-stage `AirdropCapabilities.probe` (`AirdropCapabilityReport`, `AirdropCapabilityStage`, `AirdropUsbDongle`) covering Linux (sysfs/BlueZ/`owlyd`), macOS, iOS/iPadOS (`CFBundle` + interface probe), Android (Bionic/JNI/OTG probe), Windows (`CM_DRP_SERVICE` / WinUSB + `awdl0` link-local probe), and Web.
 - **Protocol and archive hardening:** Added clean mid-`/Ask` withdrawal handling (`withdrawn`), prompt timeout enforcement, DVZip/gzip archive size/entry limits, path-traversal/symlink/duplicate-entry rejection, and malformed request isolation.
+- **Security hardening:** Bound the Web Bluetooth device cache, enforce a native maximum of 1,024 concurrent receiver connections, authenticate Android USB permission callbacks against the requested device and `UsbManager` state, decline oversized file/URL offers before consent or queueing, sanitize and cap peer-controlled display metadata, reject unsafe local identity labels and symlinked send paths, and document AirDrop identity/contact-hash privacy limitations.
 
 ## 0.0.1
 
