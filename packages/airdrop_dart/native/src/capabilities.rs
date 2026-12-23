@@ -148,7 +148,7 @@ pub(crate) fn classify_usb_id(
 
 /// The attached adapter that `owly-userspace` can drive, if possible one that is
 /// ready to use. It has a driver for the MT7612U, not for other 5 GHz chips.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 fn owly_userspace_radio(dongles: &[UsbDongleInfo]) -> Option<&UsbDongleInfo> {
     let driven = || {
         dongles
@@ -161,7 +161,7 @@ fn owly_userspace_radio(dongles: &[UsbDongleInfo]) -> Option<&UsbDongleInfo> {
 }
 
 /// Says that `owly-userspace` can't drive the attached adapters.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 fn no_userspace_driver(dongles: &[UsbDongleInfo]) -> Option<String> {
     let dongle = dongles.first()?;
     let mut reason = format!(
@@ -301,10 +301,80 @@ fn probe_linux_owlyd(deep_probe: bool) -> (bool, Option<String>, Option<bool>, S
                 let drv = val.get("driver").and_then(|d| d.as_str()).unwrap_or("?");
                 let status = val.get("status").and_then(|s| s.as_str()).unwrap_or("?");
                 detail.push_str(&format!(", driver={drv}, probe={status}"));
+                // For example that a card is untested, and the setting that allows it.
+                if let Some(say) = val.pointer("/missing/0/say").and_then(|s| s.as_str()) {
+                    detail.push_str(&format!(": {say}"));
+                }
             }
         }
     }
     (true, state, hardware_ready, detail)
+}
+
+/// The AWDL frame observation and participation stages. `owlyd` is `None` if the
+/// service is not running, or what it said about its hardware, if it did. It
+/// knows which cards it can use, so the USB ID only counts while it has not said.
+#[cfg(target_os = "linux")]
+fn linux_awdl_from_probe(
+    awdl_idx: u32,
+    owlyd: Option<Option<bool>>,
+    owly_state: Option<&str>,
+    has_5ghz_dongle: bool,
+    owly_summary: &str,
+) -> (
+    (CapabilityAvailability, String),
+    (CapabilityAvailability, String),
+) {
+    let has_radio = owlyd.is_some_and(|hw| hw.unwrap_or(has_5ghz_dongle));
+    let observation = if awdl_idx != 0 || has_radio {
+        (
+            CapabilityAvailability::Available,
+            format!("Active-monitor AWDL radio available via owlyd ({owly_summary})"),
+        )
+    } else if owlyd == Some(Some(false)) {
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            format!("owlyd has no Wi-Fi card that it will use ({owly_summary})"),
+        )
+    } else if owlyd.is_some() {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            format!("owlyd present ({owly_summary}); run deep probe or attach MT7612U"),
+        )
+    } else if has_5ghz_dongle {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            "5 GHz dongle attached, but owlyd service not running".to_string(),
+        )
+    } else {
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            "owlyd service not running and no awdl0 interface active".to_string(),
+        )
+    };
+
+    let participation = if awdl_idx != 0 || owly_state == Some("up") {
+        (
+            CapabilityAvailability::Available,
+            format!("awdl0 active (scope={awdl_idx}, {owly_summary})"),
+        )
+    } else if has_radio {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            format!("Owly radio ready ({owly_summary}); acquire owly lease to bring awdl0 up"),
+        )
+    } else if owlyd.is_none() && has_5ghz_dongle {
+        (
+            CapabilityAvailability::RequiresConfiguration,
+            format!("5 GHz dongle attached, but no owlyd to bring awdl0 up ({owly_summary})"),
+        )
+    } else {
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            format!("No AWDL link interface ({owly_summary})"),
+        )
+    };
+    (observation, participation)
 }
 
 #[cfg(target_os = "linux")]
@@ -360,46 +430,14 @@ fn linux_report(deep_probe: bool) -> CapabilityReport {
         )
     };
 
-    let (awdl_obs_avail, awdl_obs_reason) =
-        if awdl_idx != 0 || owly_hw == Some(true) || has_5ghz_dongle {
-            (
-                CapabilityAvailability::Available,
-                format!("Active-monitor AWDL radio available via owlyd ({owly_summary})"),
-            )
-        } else if owly_up_dbus && owly_hw == Some(false) {
-            (
-                CapabilityAvailability::RequiresExternalHardware,
-                format!("Internal Wi-Fi lacks active-monitor 5 GHz AWDL channels ({owly_summary})"),
-            )
-        } else if owly_up_dbus {
-            (
-                CapabilityAvailability::RequiresConfiguration,
-                format!("owlyd present ({owly_summary}); run deep probe or attach MT7612U"),
-            )
-        } else {
-            (
-                CapabilityAvailability::RequiresExternalHardware,
-                "owlyd service not running and no awdl0 interface active".to_string(),
-            )
-        };
-
-    let (awdl_part_avail, awdl_part_reason) =
-        if awdl_idx != 0 || owly_state.as_deref() == Some("up") {
-            (
-                CapabilityAvailability::Available,
-                format!("awdl0 active (scope={awdl_idx}, {owly_summary})"),
-            )
-        } else if owly_hw == Some(true) || has_5ghz_dongle {
-            (
-                CapabilityAvailability::RequiresConfiguration,
-                format!("Owly radio ready ({owly_summary}); acquire owly lease to bring awdl0 up"),
-            )
-        } else {
-            (
-                CapabilityAvailability::RequiresExternalHardware,
-                format!("No AWDL link interface ({owly_summary})"),
-            )
-        };
+    let ((awdl_obs_avail, awdl_obs_reason), (awdl_part_avail, awdl_part_reason)) =
+        linux_awdl_from_probe(
+            awdl_idx,
+            owly_up_dbus.then_some(owly_hw),
+            owly_state.as_deref(),
+            has_5ghz_dongle,
+            &owly_summary,
+        );
 
     let (mdns_avail, mdns_reason) = if awdl_idx != 0 {
         (
@@ -1304,10 +1342,8 @@ fn build_android_report(
         ),
     };
 
-    let has_5ghz_usb = usb_dongles.iter().any(|d| d.supports_5ghz_awdl);
-    let has_5ghz_usb_ready = usb_dongles
-        .iter()
-        .any(|d| d.supports_5ghz_awdl && d.driver_ready);
+    let radio = owly_userspace_radio(&usb_dongles);
+    let no_driver = no_userspace_driver(&usb_dongles);
     let wifi_aware = snap.is_some_and(|s| s.wifi_aware_supported) || has_aware_iface;
     let quick_share = snap.is_some_and(|s| s.quick_share_present);
     let soc_desc = snap
@@ -1321,23 +1357,35 @@ fn build_android_report(
             "awdl0 network interface present".to_string(),
             "Run browseP2p and AirDrop HTTPS exchange over awdl0".to_string(),
         )
-    } else if has_5ghz_usb_ready {
+    } else if let Some(d) = radio.filter(|d| d.driver_ready) {
         (
             CapabilityAvailability::RequiresConfiguration,
-            "5 GHz USB OTG radio attached with UsbManager permission granted; open fd via openUsbDeviceFd for owly-userspace".to_string(),
+            format!(
+                "{}, {}, attached with UsbManager permission granted; open fd via openUsbDeviceFd for owly-userspace",
+                d.vid_pid, d.chipset
+            ),
             "Bind UsbRadioHandle::open_from_fd with owly-userspace once MT7612U RF init lands".to_string(),
         )
-    } else if has_5ghz_usb {
+    } else if let Some(d) = radio {
         (
             CapabilityAvailability::RequiresConfiguration,
-            "5 GHz USB OTG radio attached without Android UsbManager permission".to_string(),
+            format!(
+                "{}, {}, attached without Android UsbManager permission",
+                d.vid_pid, d.chipset
+            ),
             "Call AirdropAndroidBridge.requestUsbPermission(vid, pid) to obtain UsbDeviceConnection fd".to_string(),
+        )
+    } else if let Some(reason) = &no_driver {
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            reason.clone(),
+            "Attach USB OTG MT7612U (0e8d:7612) and enumerate via UsbManager".to_string(),
         )
     } else {
         (
             CapabilityAvailability::RequiresExternalHardware,
             format!(
-                "Stock Android SELinux blocks nl80211 monitor on internal Wi-Fi (soc={soc_desc}, wifiAware={wifi_aware}); attach 5 GHz USB OTG radio"
+                "Stock Android SELinux blocks nl80211 monitor on internal Wi-Fi (soc={soc_desc}, wifiAware={wifi_aware}); attach an MT7612U over USB OTG"
             ),
             "Attach USB OTG MT7612U (0e8d:7612) and enumerate via UsbManager".to_string(),
         )
@@ -1349,13 +1397,21 @@ fn build_android_report(
             "awdl0 link interface active on Android".to_string(),
             "Verify fe80::/64 reachability to Apple peer".to_string(),
         )
-    } else if has_5ghz_usb {
+    } else if let Some(d) = radio {
         (
             CapabilityAvailability::RequiresConfiguration,
             format!(
-                "External 5 GHz USB OTG radio detected (driver_ready={has_5ghz_usb_ready}); connect owly-userspace smoltcp over detached USB fd"
+                "{}, {}, detected (driver_ready={}); connect owly-userspace smoltcp over detached USB fd",
+                d.vid_pid, d.chipset, d.driver_ready
             ),
             "Grant USB permission and attach owly-userspace transport".to_string(),
+        )
+    } else if let Some(reason) = no_driver {
+        (
+            CapabilityAvailability::RequiresExternalHardware,
+            reason,
+            "Plug MT7612U (0e8d:7612) via USB OTG and call AirdropAndroidBridge.openUsbDeviceFd"
+                .to_string(),
         )
     } else if wifi_aware && quick_share {
         (
@@ -1374,7 +1430,7 @@ fn build_android_report(
         (
             CapabilityAvailability::RequiresExternalHardware,
             format!(
-                "{qs_note} (soc={soc_desc}); attach 5 GHz USB OTG radio for owly-userspace AWDL"
+                "{qs_note} (soc={soc_desc}); attach an MT7612U over USB OTG for owly-userspace AWDL"
             ),
             "Plug MT7612U (0e8d:7612) via USB OTG and call AirdropAndroidBridge.openUsbDeviceFd"
                 .to_string(),
@@ -2061,6 +2117,58 @@ mod tests {
     }
 
     #[test]
+    fn android_and_windows_reports_know_which_dongles_owly_userspace_can_drive() {
+        let awdl = |report: &CapabilityReport| {
+            let layer = |stage| report.layers.iter().find(|l| l.stage == stage).unwrap();
+            let (obs, part) = (layer("awdlFrameObservation"), layer("awdlParticipation"));
+            assert_eq!(obs.availability, part.availability);
+            (part.availability, obs.reason.clone(), part.reason.clone())
+        };
+        for (vid, pid, driven) in [
+            ("0e8d", "7612", true),
+            ("0b05", "17eb", true),
+            ("0846", "9053", true),
+            ("045e", "02e6", false),
+            ("0e8d", "7610", false),
+            ("0bda", "8812", false),
+            ("0bda", "b812", false),
+            ("0cf3", "9271", false),
+        ] {
+            let expected = if driven {
+                CapabilityAvailability::RequiresConfiguration
+            } else {
+                CapabilityAvailability::RequiresExternalHardware
+            };
+            for ready in [false, true] {
+                let dongle = classify_usb_id(vid, pid, String::new(), ready).unwrap();
+                let snap: AndroidPlatformSnapshot = serde_json::from_value(serde_json::json!({
+                    "bridgeInitialized": true,
+                    "usbDevices": [{
+                        "vendorIdHex": vid,
+                        "productIdHex": pid,
+                        "hasPermission": ready,
+                        "deviceClass": 0,
+                        "interfaceCount": 1
+                    }]
+                }))
+                .unwrap();
+                for report in [
+                    windows_report_from_probe(vec![dongle.clone()], 0, None),
+                    build_android_report(Some(&snap), &BTreeMap::new(), &[], false, false),
+                ] {
+                    let (availability, observation, participation) = awdl(&report);
+                    assert_eq!(availability, expected, "{} {vid}:{pid}", report.platform);
+                    for reason in [observation, participation] {
+                        assert!(reason.contains(&dongle.vid_pid), "{reason}");
+                        assert!(reason.contains(&dongle.chipset), "{reason}");
+                        assert_eq!(reason.contains("has no driver"), !driven, "{reason}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn windows_report_does_not_rule_out_the_2_4_ghz_band() {
         let ar = classify_usb_id("0cf3", "9271", String::new(), false).unwrap();
         let report = windows_report_from_probe(vec![ar], 0, None);
@@ -2191,6 +2299,38 @@ mod tests {
             CapabilityAvailability::RequiresConfiguration
         );
         assert!(sim_awdl.reason.contains("awdl0Index=0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_report_believes_owlyd_rather_than_the_usb_id() {
+        use CapabilityAvailability::{Available, RequiresConfiguration, RequiresExternalHardware};
+
+        let awdl = |owlyd, dongle| {
+            let ((obs, obs_reason), (part, _)) =
+                linux_awdl_from_probe(0, owlyd, Some("off"), dongle, "summary");
+            (obs, part, obs_reason)
+        };
+        // owlyd refuses the attached RTL8812AU, or likes a card without a USB ID.
+        let (obs, part, reason) = awdl(Some(Some(false)), true);
+        assert_eq!(
+            (obs, part),
+            (RequiresExternalHardware, RequiresExternalHardware)
+        );
+        assert!(reason.contains("no Wi-Fi card that it will use"));
+        let (obs, part, _) = awdl(Some(Some(true)), false);
+        assert_eq!((obs, part), (Available, RequiresConfiguration));
+        // It hasn't said, or it isn't there.
+        let (obs, part, _) = awdl(Some(None), true);
+        assert_eq!((obs, part), (Available, RequiresConfiguration));
+        let (obs, part, reason) = awdl(None, true);
+        assert_eq!((obs, part), (RequiresConfiguration, RequiresConfiguration));
+        assert!(reason.contains("owlyd service not running"));
+        let (obs, part, _) = awdl(None, false);
+        assert_eq!(
+            (obs, part),
+            (RequiresExternalHardware, RequiresExternalHardware)
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -83,10 +83,9 @@ However:
   cannot expose Apple AWDL frames from the internal Wi-Fi chipset.
 - `AirdropAndroidBridge` therefore exposes Android's standard `UsbManager`
   permission and file-descriptor handoff (`hasUsbPermission`,
-  `requestUsbPermission`, `openUsbDeviceFd`, `closeUsbDeviceFd`) so external
-  5 GHz USB OTG radios (such as `0e8d:7612` MT7612U via `owly-userspace`
-  `UsbRadioHandle::open_from_fd`) can supply userspace AWDL transport when
-  attached via USB OTG.
+  `requestUsbPermission`, `openUsbDeviceFd`, `closeUsbDeviceFd`) so an external
+  MT7612U (`0e8d:7612`, via `owly-userspace` `UsbRadioHandle::open_from_fd`) can
+  supply userspace AWDL transport when attached via USB OTG.
 - The `AirdropTransfer` / `AirdropReceiver` HTTPS + CPIO/bplist/TLS state machine
   supports `aarch64-linux-android` over any mutually reachable IPv6 transport,
   including an active OTG AWDL interface.
