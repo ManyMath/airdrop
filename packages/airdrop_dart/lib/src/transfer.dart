@@ -447,6 +447,9 @@ class AirdropTransfer {
   /// `org.bluez.LEAdvertisingManager1`, connectable peripheral), and Windows
   /// (WinRT `BluetoothLEAdvertisementPublisher`, `ADV_NONCONN_IND`).
   ///
+  /// Throws an `AirdropException` if the advertisement can't be started. On
+  /// Android and Windows this can take up to 5 s.
+  ///
   /// [hashes] are broadcast 16-bit contact hints that can be brute-forced.
   /// Prefer the anonymous default, and never use a hash match as authentication.
   static Future<AirdropBleAdvertiser> startBleWakeAdvert({

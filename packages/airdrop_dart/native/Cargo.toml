@@ -13,6 +13,7 @@ repository = "https://github.com/ManyMath/airdrop"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+bluetooth_core = { version = "0.0.3", default-features = false, features = ["advertise"] }
 btleplug = "0.11"
 futures-util = "0.3"
 getrandom = "0.3"
@@ -27,14 +28,12 @@ uuid = "1"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-dbus = { version = "0.9", features = ["futures"] }
-dbus-tokio = "0.7"
+dbus = "0.9"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.19"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Devices_Bluetooth_Advertisement", "Foundation", "Foundation_Collections", "Storage_Streams"] }
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]

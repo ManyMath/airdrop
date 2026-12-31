@@ -41,6 +41,7 @@ void main(List<String> args) async {
     await RustBuilder(
       assetName: 'src/backends/native/airdrop_ffi_bindings.dart',
       extraCargoEnvironmentVariables: {
+        'CARGO_NET_GIT_FETCH_WITH_CLI': 'true',
         ..._androidRustflags,
         ..._appleDeploymentTarget(code),
       },

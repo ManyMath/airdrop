@@ -8,21 +8,30 @@ BLE access and USB OTG radio discovery require host Android integration. The
 Android host app must:
 
 1. Copy [`AirdropAndroidBridge.kt`](AirdropAndroidBridge.kt) into the app module
-   without changing its `com.manymath.airdrop` package. No external `droidplug`
-   Java sources or snapshot Maven repositories are required: the bridge drives
-   Android's framework `BluetoothLeScanner` (including BLE 5 extended adverts on
-   API 26+) and `BluetoothLeAdvertiser` directly over JNI. (`init()` also probes
+   without changing its `com.manymath.airdrop` package. For BLE wake
+   advertising, either depend on `bluetooth_flutter` (which bundles
+   `com.manymath.bluetooth_flutter.BleAdvertiser` and its consumer ProGuard
+   rules) or also copy [`BleAdvertiser.java`](BleAdvertiser.java) into the app
+   module without changing its `com.manymath.bluetooth_flutter` package. No
+   external `droidplug` Java sources or snapshot Maven repositories are
+   required: the bridge drives Android's framework `BluetoothLeScanner`
+   (including BLE 5 extended adverts on API 26+) and delegates BLE advertising
+   through `bluetooth_core::advertise` to `BleAdvertiser`. (`init()` also probes
    optional btleplug helpers as a fallback if present.)
 
-   `libairdrop_cli.so` calls the scan, wake-advertising, USB-fd, and `take*Error`
-   methods by name over JNI. Because some have no Kotlin callers, protect them
-   from R8/ProGuard removal in release builds by adding this rule to the app's
-   `proguard-rules.pro`:
+   `libairdrop_cli.so` calls the scan, USB-fd, `take*Error`, and `BleAdvertiser`
+   methods by name over JNI. Because some have no Kotlin/Java callers, protect
+   them from R8/ProGuard removal in release builds by adding these rules to the
+   app's `proguard-rules.pro` (the `BleAdvertiser` rule is already shipped in
+   `bluetooth_flutter`'s `consumer-rules.pro` when using that plugin):
 
    ```proguard
    -keep class com.manymath.airdrop.AirdropAndroidBridge {
        public static <methods>;
        native <methods>;
+   }
+   -keep class com.manymath.bluetooth_flutter.BleAdvertiser {
+       public static <methods>;
    }
    ```
 

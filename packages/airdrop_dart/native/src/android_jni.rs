@@ -1,10 +1,11 @@
 //! Android JNI entry points for zero-dependency BLE Continuity scanning,
-//! `btleplug` fallback init, BLE peripheral wake advertising, and USB OTG fd handoff.
+//! `btleplug` fallback init, shared `bluetooth_core` BLE advertising init, and
+//! USB OTG fd handoff.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6};
 use jni::{JNIEnv, JavaVM};
 
@@ -55,6 +56,23 @@ pub extern "system" fn Java_com_manymath_airdrop_AirdropAndroidBridge_nativeInit
 fn clear_pending_exception(env: &JNIEnv<'_>) {
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
+    }
+}
+
+/// Initializes the shared `bluetooth_core` Android BLE advertiser helper
+/// (`com.manymath.bluetooth_flutter.BleAdvertiser`) with the host context.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_manymath_airdrop_AirdropAndroidBridge_nativeInitAdvertiser(
+    env_raw: *mut c_void,
+    _class_raw: *mut c_void,
+    context_raw: *mut c_void,
+) -> jboolean {
+    match bluetooth_core::advertise::android::init_from_raw(env_raw, context_raw) {
+        Ok(()) => JNI_TRUE,
+        Err(e) => {
+            set_last_error(format!("bluetooth_core android advertiser init: {e}"));
+            JNI_FALSE
+        }
     }
 }
 
@@ -180,58 +198,6 @@ impl AndroidBleScanner {
         .map_err(|e| {
             clear_pending_exception(&env);
             format!("stop Android BLE scanner: {e}")
-        })
-    }
-}
-
-/// Kotlin-owned Android BLE advertiser, referenced by an opaque numeric ID.
-pub(crate) struct AndroidBleAdvertiser {
-    id: jlong,
-}
-
-impl AndroidBleAdvertiser {
-    pub(crate) fn start(payload: &[u8]) -> Result<Self, String> {
-        let (env, bridge) = bridge_env()?;
-        let payload = env.byte_array_from_slice(payload).map_err(|e| {
-            clear_pending_exception(&env);
-            format!("create Android BLE payload: {e}")
-        })?;
-        let payload = JObject::from(payload);
-        let id = env
-            .call_static_method(
-                JClass::from(bridge.as_obj()),
-                "startBleWakeAdvert",
-                "([B)J",
-                &[JValue::Object(payload)],
-            )
-            .and_then(|value| value.j())
-            .map_err(|e| {
-                clear_pending_exception(&env);
-                format!("start Android BLE advertiser: {e}")
-            })?;
-        if id == 0 {
-            return Err(take_string_error(
-                &env,
-                bridge,
-                "takeBleWakeAdvertError",
-                "Android BLE advertiser failed without an error message",
-            ));
-        }
-        Ok(Self { id })
-    }
-
-    pub(crate) fn stop(self) -> Result<(), String> {
-        let (env, bridge) = bridge_env()?;
-        env.call_static_method(
-            JClass::from(bridge.as_obj()),
-            "stopBleWakeAdvert",
-            "(J)V",
-            &[JValue::Long(self.id)],
-        )
-        .and_then(|value| value.v())
-        .map_err(|e| {
-            clear_pending_exception(&env);
-            format!("stop Android BLE advertiser: {e}")
         })
     }
 }
