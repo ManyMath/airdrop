@@ -1,6 +1,6 @@
 [package]
 name = "airdrop_cli"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 description = "Native BLE scanning, BLE wake advertising, Bonjour P2P/AWDL discovery, and AirDrop transfer over owly-airdrop."
 license = "MIT"
